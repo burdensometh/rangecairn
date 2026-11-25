@@ -1,0 +1,16 @@
+[package]
+name = "rangecairn"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+license = "MIT"
+description = "Persistent ordered byte keys with snapshot range deletion"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "rangecairn"
+path = "src/main.rs"
+
+[dependencies]

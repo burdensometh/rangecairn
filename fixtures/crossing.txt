@@ -1,0 +1,16 @@
+# Commands consumed by the black-box demonstration.
+batch +61=41 +62=42 +63=43 +64=44 +65=45 +66=46
+flush
+compact 0
+compact 1
+batch ~62:66 +64=6e6577
+flush
+batch ~63:65 +63=6c6174657374
+flush
+plan 0
+compact 0
+compact 1
+scan latest fwd - - 20
+scan latest rev - - 2
+audit
+inventory
