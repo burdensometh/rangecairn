@@ -43,11 +43,22 @@ impl Plan {
         if selector.ids.is_empty() {
             return Ok(None);
         }
+        // Only destination files must join the closure, and only because the
+        // destination level has to stay non-overlapping. Sibling source files
+        // that merely overlap the envelope are deliberately *not* captured:
+        // two disjoint scoped compactions therefore select disjoint source
+        // sets and can run side by side instead of one absorbing the other.
+        // A destination file that spans both scopes is still shared; the
+        // engine serializes that job at publication and retries it, so both
+        // still advance.
         loop {
             let previous = selector.ids.len();
             for table in &candidates {
                 let meta = table.meta();
-                if !selector.ids.contains(&meta.id) && selector.intersects(&meta.span) {
+                if meta.level == destination
+                    && !selector.ids.contains(&meta.id)
+                    && selector.intersects(&meta.span)
+                {
                     selector.add(&meta.span, meta.id);
                 }
             }

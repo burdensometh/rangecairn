@@ -63,17 +63,37 @@ pub(crate) fn select(
     Plan::select(epoch, level, scope, tables, work_limit)
 }
 
-pub(crate) fn build(
-    dir: &Path,
-    first_id: u64,
+pub(crate) struct Captured {
+    partitions: Vec<Frozen>,
     plan: Plan,
-    target_keys: usize,
-    block: BuildOptions,
-    observer: &Observer,
-) -> Result<Built> {
+}
+
+pub(crate) fn capture(plan: Plan, target_keys: usize, observer: &Observer) -> Result<Captured> {
     observer.notify(FaultPoint::MergeCaptured)?;
     let records = materialize(&plan)?;
     let partitions = partition::split(records, target_keys)?;
+    Ok(Captured { partitions, plan })
+}
+
+impl Captured {
+    pub(crate) fn output_count(&self) -> usize {
+        self.partitions.len()
+    }
+
+    pub(crate) fn plan(&self) -> &Plan {
+        &self.plan
+    }
+}
+
+pub(crate) fn build(
+    dir: &Path,
+    first_id: u64,
+    captured: Captured,
+    block: BuildOptions,
+    observer: &Observer,
+) -> Result<Built> {
+    let plan = captured.plan;
+    let partitions = captured.partitions;
     let mut tables = Vec::with_capacity(partitions.len());
     let result = (|| {
         for (slot, records) in partitions.iter().enumerate() {

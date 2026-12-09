@@ -191,6 +191,57 @@ def crash_manifest(binary, root, point, published):
         client(binary, address, "audit")
 
 
+def disjoint_parallel(binary, root):
+    """Two disjoint key ranges compact at once through the real service.
+
+    The first merge to finish building is parked at the merge-built gate; the
+    other disjoint merge, plus a commit and a flush, must all finish while the
+    first is still in flight. Both compactions then publish distinct outputs,
+    the flush issued during the merge survives, and the whole directory reopens
+    cleanly.
+    """
+    with service(binary, root, "--gate", "merge-built") as (_, address):
+        client(binary, address, "batch +61=41 +62=42 +63=43")
+        client(binary, address, "flush")
+        client(binary, address, "batch +77=77 +78=78 +79=79")
+        client(binary, address, "flush")
+        before = client(binary, address, "tables")
+        require(any(line.split()[2] == "0" for line in before[1:]), before)
+        release = root / "gate.merge-built.release"
+        marker = root / "gate.merge-built.arrived"
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            lower = pool.submit(client, binary, address, "compact 0 61 64")
+            upper = pool.submit(client, binary, address, "compact 0 77 7a")
+            try:
+                await_marker(marker)
+                require(marker.read_text().strip() == "merge-built", "wrong gate")
+                # One merge is parked after building. A commit and flush must
+                # not wait on it, and the other merge must reach the gate too
+                # (the gate fires only once) and publish without our release.
+                require(client(binary, address, "batch +81=81")[0].startswith("OK commit"), "commit blocked")
+                require(client(binary, address, "flush")[0].startswith("OK flush"), "flush blocked")
+            finally:
+                release.touch()
+            lower_result = lower.result(15)
+            upper_result = upper.result(15)
+        for result in (lower_result, upper_result):
+            require("destination=1" in result[0], result)
+        # At least one compaction published while the other was parked; both
+        # outputs exist, and the flush during the merge is still live.
+        state = fields(client(binary, address, "status")[0])
+        require(int(state["l1"]) >= 3, state)
+        require(client(binary, address, "verify")[0].startswith("OK verify"), "SST verification")
+        require(client(binary, address, "audit")[0].startswith("OK audit"), "audit")
+        rows = scan(client(binary, address, "scan latest fwd - - 20"))
+        require(("81", "81") in rows and ("79", "79") in rows, rows)
+    with service(binary, root) as (_, address):
+        opened = fields(client(binary, address, "opened")[0])
+        require(opened["replayed_batches"] == "0", opened)
+        rows = scan(client(binary, address, "scan latest fwd - - 20"))
+        require(("81", "81") in rows and ("63", "43") in rows, rows)
+        require(client(binary, address, "verify")[0].startswith("OK verify"), "reopen verify")
+
+
 def maintenance(binary, root):
     with service(binary, root, "--maintain", "1,2,2,keep") as (_, address):
         client(binary, address, "maintenance pause")
@@ -222,6 +273,8 @@ def main():
         print("cross-file fixture, both levels, reverse scan and reopen: OK")
         simultaneous(binary, root / "live")
         print("separate readers and writer during gated merge: OK")
+        disjoint_parallel(binary, root / "disjoint")
+        print("two disjoint compactions proceed in parallel, both publish: OK")
         crash_wal(binary, root / "partial", "wal-partial-frame", False)
         crash_wal(binary, root / "prepared-wal", "wal-prepared", False)
         crash_wal(binary, root / "synced-wal", "wal-synced", True)

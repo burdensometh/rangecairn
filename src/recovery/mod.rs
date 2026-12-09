@@ -16,7 +16,7 @@ use crate::wal::{ReplayReport, Wal};
 use crate::{corrupt, Result};
 
 pub(crate) use catalog::Catalog;
-pub(crate) use directory::{collect, publish, sync_directory};
+pub(crate) use directory::{collect, collect_guarding, publish, sync_directory};
 
 pub(crate) struct Recovered {
     pub(crate) owner: File,

@@ -13,6 +13,10 @@ use crate::{invalid, Error, Result};
 
 use super::{FaultPoint, Observer};
 
+/// How many times a compaction re-plans after losing its inputs to a
+/// concurrent publication before reporting the conflict as stale.
+const COMPACT_ATTEMPTS: usize = 8;
+
 #[derive(Clone, Debug)]
 pub struct Options {
     pub block_bytes: usize,
@@ -104,13 +108,20 @@ pub struct Database {
     options: Options,
     observer: Observer,
     state: Mutex<State>,
-    maintenance: Mutex<()>,
     opened: OpenReport,
     _owner: File,
 }
 
 struct State {
     catalog: Catalog,
+    /// High-water mark for table identities. Compactions reserve a contiguous
+    /// range here before building outside the state lock, so two concurrent
+    /// jobs can never select the same output names even when their key ranges
+    /// are disjoint only at publication time.
+    next_id: u64,
+    /// Identities that belong to an in-flight build. Their files must survive
+    /// collection even though they are not yet referenced by the manifest.
+    building: BTreeSet<u64>,
     mem: Arc<Memtable>,
     tables: Vec<Arc<Table>>,
     retired: Vec<Retired>,
@@ -137,8 +148,11 @@ impl Database {
         options.validate()?;
         let root = absolute(root.as_ref())?;
         let recovered = recovery::open(&root)?;
+        let next_id = recovered.catalog.next_id;
         let state = State {
             catalog: recovered.catalog,
+            next_id,
+            building: BTreeSet::new(),
             mem: Arc::new(recovered.mem),
             tables: recovered.tables,
             retired: Vec::new(),
@@ -151,7 +165,6 @@ impl Database {
             options,
             observer,
             state: Mutex::new(state),
-            maintenance: Mutex::new(()),
             opened: recovered.report,
             _owner: recovered.owner,
         })
@@ -196,7 +209,6 @@ impl Database {
     }
 
     pub fn flush(&self) -> Result<FlushReport> {
-        let _maintenance = self.maintain()?;
         let mut state = self.lock()?;
         state.require_writable()?;
         let operations = state.mem.operations();
@@ -209,10 +221,18 @@ impl Database {
             });
         }
 
-        let id = state.catalog.next_id;
+        // Flush holds the state lock across the build: the active memtable must
+        // not accept commits that would be dropped when it is replaced, and the
+        // README documents that foreground flush serializes writes. A merge
+        // build runs the other side of this lock, so a long compaction never
+        // stalls this flush.
+        let id = state.next_id;
         let next_id = id.checked_add(1).ok_or_else(|| invalid("table identity exhausted"))?;
         let frozen = state.mem.freeze();
-        let table = Arc::new(table::build(&self.root, id, 0, &frozen, self.options.blocks())?);
+        let table = match table::build(&self.root, id, 0, &frozen, self.options.blocks()) {
+            Ok(table) => Arc::new(table),
+            Err(error) => return Err(error),
+        };
         let floor = state.mem.high();
         let mut metadata = state.catalog.tables.clone();
         metadata.push(table.meta().clone());
@@ -228,6 +248,7 @@ impl Database {
                 return Err(error);
             }
         };
+        state.next_id = next_id;
         self.install(&mut state, catalog)?;
         state.tables.push(table);
         state.mem = Arc::new(Memtable::default());
@@ -241,72 +262,124 @@ impl Database {
     }
 
     pub fn compact(&self, level: u8, bounds: &Bounds) -> Result<Option<MergeReport>> {
-        let _maintenance = self.maintain()?;
-        let (plan, first_id) = {
-            let state = self.lock()?;
-            state.require_writable()?;
-            let plan = compaction::select(
-                state.catalog.epoch,
-                level,
-                bounds,
-                &state.tables,
-                self.options.max_merge_bytes,
-            )?;
+        // Disjoint key ranges compact in parallel: each job plans, reads and
+        // builds outside the state lock and only takes it to reserve output
+        // identities and to publish. A job that planned against tables another
+        // publication has already consumed is retried against the fresh
+        // manifest, so two jobs whose scopes share a crossing file both reach a
+        // result without either overwriting the other's output files.
+        for attempt in 0..COMPACT_ATTEMPTS {
+            let plan = {
+                let state = self.lock()?;
+                state.require_writable()?;
+                compaction::select(
+                    state.catalog.epoch,
+                    level,
+                    bounds,
+                    &state.tables,
+                    self.options.max_merge_bytes,
+                )?
+            };
             let Some(plan) = plan else {
                 return Ok(None);
             };
-            (plan, state.catalog.next_id)
-        };
+            let captured = compaction::capture(plan, self.options.merge_keys, &self.observer)?;
+            let count = captured.output_count();
+            let inputs = compaction::input_ids(captured.plan());
+            let first_id = {
+                let mut state = self.lock()?;
+                state.require_writable()?;
+                let first_id = state.next_id;
+                let next_id = first_id
+                    .checked_add(count as u64)
+                    .ok_or_else(|| invalid("table identity exhausted"))?;
+                state.next_id = next_id;
+                for slot in 0..count as u64 {
+                    state.building.insert(first_id + slot);
+                }
+                first_id
+            };
 
-        let built = compaction::build(
-            &self.root,
-            first_id,
-            plan,
-            self.options.merge_keys,
-            self.options.blocks(),
-            &self.observer,
-        )?;
+            let built = match compaction::build(
+                &self.root,
+                first_id,
+                captured,
+                self.options.blocks(),
+                &self.observer,
+            ) {
+                Ok(built) => built,
+                Err(error) => {
+                    if let Ok(mut state) = self.lock() {
+                        for slot in 0..count as u64 {
+                            state.building.remove(&(first_id + slot));
+                        }
+                    }
+                    return Err(error);
+                }
+            };
 
-        let mut state = match self.lock() {
-            Ok(state) => state,
-            Err(error) => {
-                built.abort(&self.root);
-                return Err(error);
+            let mut state = match self.lock() {
+                Ok(state) => state,
+                Err(error) => {
+                    built.abort(&self.root);
+                    return Err(error);
+                }
+            };
+            for slot in 0..count as u64 {
+                state.building.remove(&(first_id + slot));
             }
-        };
-        let ids = compaction::input_ids(&built.plan);
-        let prepared = self.prepare_merge(&state, &built, first_id, &ids);
-        let catalog = match prepared {
-            Ok(catalog) => catalog,
-            Err(error) => {
-                built.abort(&self.root);
-                return Err(error);
+            let prepared = self.prepare_merge(&state, &built, &inputs);
+            match prepared {
+                Ok(catalog) => {
+                    self.install(&mut state, catalog)?;
+                    let report = built.report(state.catalog.epoch);
+                    state.replace(&inputs, built.tables);
+                    return Ok(Some(report));
+                }
+                Err(error) => {
+                    built.abort(&self.root);
+                    if !matches!(error, Error::Stale(_)) || attempt + 1 == COMPACT_ATTEMPTS {
+                        return Err(error);
+                    }
+                }
             }
-        };
-
-        self.install(&mut state, catalog)?;
-        let report = built.report(state.catalog.epoch);
-        state.replace(&ids, built.tables);
-        Ok(Some(report))
+        }
+        Err(Error::Stale("compaction could not settle against concurrent publication".into()))
     }
 
     fn prepare_merge(
         &self,
         state: &State,
         built: &compaction::Built,
-        first_id: u64,
         inputs: &BTreeSet<u64>,
     ) -> Result<Catalog> {
         state.require_writable()?;
-        if built.plan.epoch != state.catalog.epoch
-            || state.catalog.next_id != first_id
-            || !inputs.iter().all(|id| state.tables.iter().any(|table| table.meta().id == *id))
-        {
+        // Publication composes with any concurrent flush or disjoint merge: it
+        // only drops this job's own inputs from the manifest and appends this
+        // job's outputs. If another publication already consumed one of those
+        // inputs, the job is reported stale and retried rather than writing
+        // over the other job's files.
+        if !inputs.iter().all(|id| state.tables.iter().any(|table| table.meta().id == *id)) {
             return Err(Error::Stale("compaction inputs no longer match the manifest".into()));
         }
-        let next_id = first_id
-            .checked_add(built.tables.len() as u64)
-            .ok_or_else(|| invalid("table identity exhausted"))?;
+        // A concurrent job may have published a destination table this job did
+        // not select but whose span overlaps our outputs. Keeping both would
+        // make the destination level overlap and the manifest invalid, so
+        // re-plan instead of publishing a corrupt level.
+        let destination = built.plan.destination;
+        for output in &built.tables {
+            let span = output.meta().span.clone();
+            let clashing = state.catalog.tables.iter().any(|meta| {
+                meta.level == destination
+                    && !inputs.contains(&meta.id)
+                    && meta.span.overlaps(&span)
+            });
+            if clashing {
+                return Err(Error::Stale(
+                    "a concurrent merge published an overlapping destination table".into(),
+                ));
+            }
+        }
         let metadata = state
             .catalog
             .tables
@@ -315,7 +388,7 @@ impl Database {
             .cloned()
             .chain(built.tables.iter().map(|table| table.meta().clone()))
             .collect();
-        state.catalog.advance(next_id, state.catalog.floor, metadata)
+        state.catalog.advance(state.next_id, state.catalog.floor, metadata)
     }
 
     fn install(&self, state: &mut State, catalog: Catalog) -> Result<()> {
@@ -332,13 +405,13 @@ impl Database {
     }
 
     pub fn collect(&self) -> Result<usize> {
-        let _maintenance = self.maintain()?;
         let mut state = self.lock()?;
         state.require_writable()?;
         let reachable = state
             .tables
             .iter()
             .map(|table| table.meta().id)
+            .chain(state.building.iter().copied())
             .chain(
                 state
                     .retired
@@ -347,7 +420,7 @@ impl Database {
                     .map(|retired| retired.id),
             )
             .collect::<Vec<_>>();
-        let removed = recovery::collect(&self.root, reachable)?;
+        let removed = recovery::collect_guarding(&self.root, reachable, &state.building)?;
         state.retired.retain(|retired| retired.table.strong_count() > 0);
         Ok(removed)
     }
@@ -404,7 +477,6 @@ impl Database {
     }
 
     pub fn audit(&self) -> Result<super::AuditReport> {
-        let _maintenance = self.maintain()?;
         let state = self.lock()?;
         state.require_writable()?;
         recovery::audit(
@@ -470,12 +542,6 @@ impl Database {
 
     fn lock(&self) -> Result<MutexGuard<'_, State>> {
         self.state.lock().map_err(|_| Error::Closed("database state lock poisoned".into()))
-    }
-
-    fn maintain(&self) -> Result<MutexGuard<'_, ()>> {
-        self.maintenance
-            .lock()
-            .map_err(|_| Error::Closed("maintenance lock poisoned".into()))
     }
 }
 
