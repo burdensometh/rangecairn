@@ -13,6 +13,7 @@ pub(super) enum Request {
     Batch(Vec<Mutation>),
     Get(Selector, Vec<u8>),
     Lookup(Selector, Vec<Vec<u8>>),
+    Explain(Selector, Vec<u8>),
     Scan(Selector, Direction, Bounds, usize),
     Snapshot,
     Drop(u64),
@@ -44,6 +45,7 @@ impl Request {
             "ping" => Self::Ping,
             "batch" => return Self::parse_batch(parts),
             "get" => Self::Get(selector(&mut parts)?, key(required(&mut parts, "key")?)?),
+            "explain" => Self::Explain(selector(&mut parts)?, key(required(&mut parts, "key")?)?),
             "lookup" => {
                 let view = selector(&mut parts)?;
                 return Self::parse_lookup(view, parts);

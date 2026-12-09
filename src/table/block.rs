@@ -72,12 +72,14 @@ impl Entry for Interval {
     }
 
     fn bytes(&self) -> usize {
-        16 + self.start.len() + self.end.len()
+        24 + self.start.len() + self.end.len() + self.origin_start.len() + self.origin_end.len()
     }
 
     fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         push_bytes(out, &self.start)?;
         push_bytes(out, &self.end)?;
+        push_bytes(out, &self.origin_start)?;
+        push_bytes(out, &self.origin_end)?;
         push_u64(out, self.sequence);
         Ok(())
     }
@@ -85,11 +87,16 @@ impl Entry for Interval {
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self> {
         let start = decoder.bytes(MAX_KEY)?.to_vec();
         let end = decoder.bytes(MAX_KEY)?.to_vec();
+        let origin_start = decoder.bytes(MAX_KEY)?.to_vec();
+        let origin_end = decoder.bytes(MAX_KEY)?.to_vec();
         let sequence = decoder.u64()?;
         if start >= end {
             return Err(decoder.fail("interval start >= end"));
         }
-        Ok(Self { start, end, sequence })
+        if origin_start > start || origin_end < end || origin_start >= origin_end {
+            return Err(decoder.fail("interval fragment escapes its original range"));
+        }
+        Ok(Self { start, end, sequence, origin_start, origin_end })
     }
 
     fn span(entries: &[Self]) -> Span {

@@ -122,14 +122,32 @@ fn frame_header(bytes: &[u8]) -> Result<Frame> {
             "inventory" | "audit" => b"FILE ",
             "plan" => b"INPUT ",
             "timeline" => b"BATCH ",
+            "explain" => b"EVENT ",
             _ => b"",
         }
     };
     let rows = if prefix.is_empty() {
         0
-    } else {
+    } else if kind == "explain" {
+        // `OK explain <status> <cutoff> <count> <value>`
+        let _status = fields
+            .next()
+            .ok_or_else(|| Error::Closed("missing explain status".to_owned()))?;
+        let _cutoff = fields
+            .next()
+            .ok_or_else(|| Error::Closed("missing explain cutoff".to_owned()))?;
         number(
-            fields.next().ok_or_else(|| Error::Closed("missing response count".into()))?,
+            fields
+                .next()
+                .ok_or_else(|| Error::Closed("missing response count".to_owned()))?,
+            "response count",
+        )?
+    } else {
+        // All other multi-line replies use `OK <kind> <count> ...`.
+        number(
+            fields
+                .next()
+                .ok_or_else(|| Error::Closed("missing response count".to_owned()))?,
             "response count",
         )?
     };

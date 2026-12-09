@@ -1,3 +1,4 @@
+mod explain;
 mod lookup;
 mod sweep;
 
@@ -9,6 +10,8 @@ use crate::table::Table;
 use crate::{corrupt, invalid, Result};
 
 use sweep::Sweep;
+
+pub use explain::{ExplainRecord, ExplainRecordKind, ExplainReport, ExplainStatus, RecordLocation};
 
 pub(crate) const MAX_SCAN_ROWS: usize = 100_000;
 

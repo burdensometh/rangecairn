@@ -28,12 +28,29 @@ target/debug/rangecairn request 127.0.0.1:8073 shutdown
 
 The latest scan returns the rewritten b and original c. The snapshot retains all three original rows. The first flush writes a single L0 file. Compaction selects the next level's overlapping inputs, clips tombstones at output boundaries, and publishes all replacement tables in one manifest update. Explicit collection reclaims retired tables once the last reader releases them.
 
+## Explaining a lookup
+
+A plain `get` only reports a value or a miss, which cannot distinguish a key that was never written from one removed by a point delete or a covering range delete. `explain VIEW KEY` resolves that against one snapshot:
+
+```sh
+rangecairn request 127.0.0.1:8073 explain latest 62
+# OK explain range-deleted 10 2 .
+# EVENT 2 put table-00000000000000000006 42
+# EVENT 7 range-delete table-00000000000000000006 fragment 62:63 origin 62:66
+```
+
+The header gives the status, the snapshot's cutoff sequence, the number of contributing events and the current value (`.` when none). Each `EVENT` is one visible write or delete in commit sequence order with its current location (`active` or the containing table). Point events are `put` (with value) or `point-delete`; a range event reports both the physical `fragment` stored in that table and the `origin` range as originally committed.
+
+Compaction clips one range delete into as many fragments as output tables it crosses. The original extent is stored alongside every fragment, so explaining any covered key returns the same deletion and its original interval even after the fragments land in different files or the process has restarted. Comparing `explain` on `latest` and on an older snapshot id shows why the same key resolved differently at each cutoff: a write committed after a snapshot never appears in that snapshot's event list, and a value rewritten after a delete is visible while the pre-delete snapshot keeps its earlier value.
+
+
 ## Commands
 
 | Request | Arguments and result |
 | --- | --- |
 | batch | One or more `+key=value`, `-key`, or `~start:end` operations. Returns first and last sequences. |
 | get | `VIEW KEY`. Returns one row or missing. |
+| explain | `VIEW KEY`. Classifies a key as `never-seen`, `point-deleted`, `range-deleted` or `visible` and lists every visible put and delete that decided the result, in sequence order. |
 | lookup | `VIEW KEY [KEY ...]`. Returns one result for each input, preserving order and duplicates. |
 | scan | `VIEW fwd|rev LOWER UPPER LIMIT`. Returns rows in scan order and a flag for additional visible rows. |
 | snapshot | Returns a process-local snapshot ID, committed sequence, and manifest generation. |

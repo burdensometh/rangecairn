@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-use rangecairn::engine::{Database, FaultPoint, Observer, Options};
+use rangecairn::engine::{
+    Database, ExplainRecordKind, ExplainStatus, FaultPoint, Observer, Options, RecordLocation,
+};
 use rangecairn::mem::{Bounds, Direction, Mutation, Row};
 use rangecairn::Error;
 
@@ -172,4 +174,138 @@ fn precommit_tail_is_repaired_and_following_commit_gets_contiguous_sequence() {
     assert_eq!(reopened.opened().replay.high, 0);
     assert_eq!(reopened.commit(vec![put(b"b", b"complete")]).unwrap().first, 1);
     assert_eq!(reopened.audit().unwrap().active_points, 1);
+}
+
+fn point_delete(key: &[u8]) -> Mutation {
+    Mutation::Delete(key.to_vec())
+}
+
+#[test]
+fn explain_classifies_every_outcome_and_lists_the_deciding_sequence() {
+    let root = Scratch::new();
+    let db = Database::open(&root.0, options()).unwrap();
+
+    let untouched = db.snapshot().unwrap().explain(b"z").unwrap();
+    assert_eq!(untouched.status, ExplainStatus::NeverSeen);
+    assert!(untouched.records.is_empty());
+
+    db.commit(vec![put(b"a", b"one"), put(b"b", b"two"), put(b"m", b"mid")]).unwrap();
+    db.flush().unwrap();
+    // Point delete a; range delete b..n covering b and m; rewrite b afterwards.
+    db.commit(vec![
+        point_delete(b"a"),
+        range(b"b", b"n"),
+        put(b"b", b"three"),
+    ])
+    .unwrap();
+
+    let view = db.snapshot().unwrap();
+
+    let point = view.explain(b"a").unwrap();
+    assert_eq!(point.status, ExplainStatus::PointDeleted);
+    assert_eq!(point.records.len(), 2);
+    assert_eq!(point.records[0].sequence, 1);
+    assert!(matches!(point.records[0].kind, ExplainRecordKind::Put(_)));
+    assert_eq!(point.records[1].sequence, 4);
+    assert!(matches!(point.records[1].kind, ExplainRecordKind::PointDelete));
+    assert!(point.records.iter().map(|record| record.sequence).is_sorted());
+
+    // The range delete at seq 5 precedes the put at seq 6, so b stays visible,
+    // and the deciding sequence lists all three events in commit order.
+    let rewritten = view.explain(b"b").unwrap();
+    assert_eq!(rewritten.status, ExplainStatus::Visible);
+    assert_eq!(rewritten.value.as_deref(), Some(b"three".as_slice()));
+    let sequences: Vec<_> = rewritten.records.iter().map(|record| record.sequence).collect();
+    assert_eq!(sequences, vec![2, 5, 6]);
+    assert!(matches!(rewritten.records[1].kind, ExplainRecordKind::RangeDelete { .. }));
+
+    // m is inside b..n and has no later write, so the range delete wins.
+    let hidden = view.explain(b"m").unwrap();
+    assert_eq!(hidden.status, ExplainStatus::RangeDeleted);
+    assert_eq!(hidden.records.len(), 2);
+    match &hidden.records[1].kind {
+        ExplainRecordKind::RangeDelete {
+            origin_start, origin_end, ..
+        } => {
+            assert_eq!(origin_start.as_slice(), b"b");
+            assert_eq!(origin_end.as_slice(), b"n");
+        }
+        other => panic!("expected range delete, got {other:?}"),
+    }
+
+    // The exclusive upper endpoint is not covered and was never written.
+    assert_eq!(view.explain(b"n").unwrap().status, ExplainStatus::NeverSeen);
+}
+
+#[test]
+fn explain_fragments_share_one_origin_after_compaction_and_snapshots_differ() {
+    let root = Scratch::new();
+    let db = Database::open(&root.0, options()).unwrap();
+    db.commit((b'a'..=b'f').map(|key| put(&[key], &[key])).collect()).unwrap();
+    let before = db.snapshot().unwrap();
+    db.flush().unwrap();
+    db.commit(vec![range(b"b", b"f"), put(b"d", b"new")]).unwrap();
+    db.flush().unwrap();
+    db.compact(0, &Bounds::default()).unwrap().unwrap();
+    let report = db.compact(1, &Bounds::default()).unwrap().unwrap();
+    assert!(report.outputs.len() > 1, "range delete must be split across files");
+
+    let view = db.snapshot().unwrap();
+
+    // Every fragment of the single range delete reports the same origin.
+    let mut origins = Vec::new();
+    let mut fragments = Vec::new();
+    for key in [b"b".as_slice(), b"c", b"d", b"e"] {
+        let report = view.explain(key).unwrap();
+        let range = report
+            .records
+            .iter()
+            .find_map(|record| match &record.kind {
+                ExplainRecordKind::RangeDelete {
+                    fragment_start,
+                    fragment_end,
+                    origin_start,
+                    origin_end,
+                } => Some((
+                    fragment_start.clone(),
+                    fragment_end.clone(),
+                    origin_start.clone(),
+                    origin_end.clone(),
+                    record.location,
+                )),
+                _ => None,
+            })
+            .unwrap();
+        fragments.push((range.0.clone(), range.1.clone(), range.4));
+        origins.push((range.2, range.3));
+    }
+    assert!(origins.windows(2).all(|pair| pair[0] == pair[1]));
+    assert_eq!(origins[0].0.as_slice(), b"b");
+    assert_eq!(origins[0].1.as_slice(), b"f");
+
+    // The physical fragments differ and live in more than one table.
+    let tables: std::collections::BTreeSet<_> = fragments
+        .iter()
+        .filter_map(|(_, _, location)| match location {
+            RecordLocation::Table(id) => Some(*id),
+            RecordLocation::Active => None,
+        })
+        .collect();
+    assert!(tables.len() > 1);
+    assert!(fragments.windows(2).any(|pair| pair[0].0 != pair[1].0 || pair[0].1 != pair[1].1));
+
+    // d was rewritten after the range delete and remains visible.
+    let d = view.explain(b"d").unwrap();
+    assert_eq!(d.status, ExplainStatus::Visible);
+    assert_eq!(d.value.as_deref(), Some(b"new".as_slice()));
+
+    // b was only covered and stays deleted.
+    assert_eq!(view.explain(b"b").unwrap().status, ExplainStatus::RangeDeleted);
+
+    // The pre-delete snapshot keeps its own answer for the same key.
+    let old_d = before.explain(b"d").unwrap();
+    assert_eq!(old_d.status, ExplainStatus::Visible);
+    assert_eq!(old_d.value.as_deref(), Some(b"d".as_slice()));
+    assert_eq!(old_d.records.len(), 1);
+    assert!(old_d.cutoff < d.cutoff);
 }

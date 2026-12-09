@@ -74,6 +74,25 @@ impl Memtable {
             .max()
     }
 
+    pub(crate) fn history(&self, key: &[u8], cutoff: Sequence) -> Vec<Version> {
+        self.keys
+            .get(key)
+            .map(|versions| {
+                let visible = versions.partition_point(|version| version.sequence <= cutoff);
+                versions[..visible].to_vec()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn covering_intervals(&self, key: &[u8], cutoff: Sequence) -> Vec<Interval> {
+        self.intervals
+            .range::<[u8], _>((Bound::Unbounded, Bound::Included(key)))
+            .flat_map(|(_, ranges)| ranges)
+            .filter(|range| range.sequence <= cutoff && range.covers(key))
+            .cloned()
+            .collect()
+    }
+
     pub(crate) fn points(&self, bounds: &Bounds, cutoff: Sequence) -> Vec<Point> {
         if bounds.empty() {
             return Vec::new();

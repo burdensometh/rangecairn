@@ -1,6 +1,9 @@
 use std::io::Write;
 
-use crate::engine::{AuditReport, InventoryFile, MergePreview, WalTimeline};
+use crate::engine::{
+    AuditReport, ExplainRecord, ExplainRecordKind, ExplainReport, InventoryFile, MergePreview,
+    RecordLocation, WalTimeline,
+};
 use crate::Result;
 
 use super::protocol::write_hex;
@@ -57,6 +60,73 @@ fn write_file(output: &mut impl Write, file: InventoryFile) -> Result<()> {
     write_hex(output, file.name.as_bytes())?;
     output.write_all(b"\n")?;
     Ok(())
+}
+
+pub(super) fn write_explain(output: &mut impl Write, report: ExplainReport) -> Result<()> {
+    let value = report.value.as_deref().unwrap_or(b"");
+    writeln!(
+        output,
+        "OK explain {} {} {} {}",
+        report.status.name(),
+        report.cutoff,
+        report.records.len(),
+        hex_string(value)
+    )?;
+    for record in report.records {
+        write_record(output, record)?;
+    }
+    Ok(())
+}
+
+fn write_record(output: &mut impl Write, record: ExplainRecord) -> Result<()> {
+    let location = match record.location {
+        RecordLocation::Active => "active".to_owned(),
+        RecordLocation::Table(id) => format!("table-{id:020}"),
+    };
+    match record.kind {
+        ExplainRecordKind::Put(value) => {
+            write!(output, "EVENT {} put {} ", record.sequence, location)?;
+            write_hex(output, &value)?;
+            writeln!(output)?;
+        }
+        ExplainRecordKind::PointDelete => {
+            writeln!(output, "EVENT {} point-delete {}", record.sequence, location)?;
+        }
+        ExplainRecordKind::RangeDelete {
+            fragment_start,
+            fragment_end,
+            origin_start,
+            origin_end,
+        } => {
+            write!(
+                output,
+                "EVENT {} range-delete {} fragment ",
+                record.sequence, location
+            )?;
+            write_hex(output, &fragment_start)?;
+            output.write_all(b":")?;
+            write_hex(output, &fragment_end)?;
+            output.write_all(b" origin ")?;
+            write_hex(output, &origin_start)?;
+            output.write_all(b":")?;
+            write_hex(output, &origin_end)?;
+            writeln!(output)?;
+        }
+    }
+    Ok(())
+}
+
+fn hex_string(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return ".".to_owned();
+    }
+    let mut out = String::with_capacity(bytes.len() * 2);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for byte in bytes {
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+    out
 }
 
 pub(super) fn write_plan(output: &mut impl Write, plan: MergePreview) -> Result<()> {

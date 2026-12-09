@@ -1,4 +1,5 @@
 mod block;
+mod explain;
 mod format;
 mod lookup;
 mod reader;

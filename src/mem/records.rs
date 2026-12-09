@@ -172,9 +172,24 @@ pub(crate) struct Interval {
     pub(crate) start: Key,
     pub(crate) end: Key,
     pub(crate) sequence: Sequence,
+    // Original extent of the committed range delete. Compaction clips
+    // `start..end` at output table boundaries but keeps these fields intact,
+    // so every fragment of one deletion reports the same original interval.
+    pub(crate) origin_start: Key,
+    pub(crate) origin_end: Key,
 }
 
 impl Interval {
+    pub(crate) fn new(start: Key, end: Key, sequence: Sequence) -> Self {
+        Self {
+            origin_start: start.clone(),
+            origin_end: end.clone(),
+            start,
+            end,
+            sequence,
+        }
+    }
+
     pub(crate) fn compare(left: &Self, right: &Self) -> Ordering {
         left.start
             .cmp(&right.start)
@@ -193,6 +208,8 @@ impl Interval {
             start: start.to_vec(),
             end: end.to_vec(),
             sequence: self.sequence,
+            origin_start: self.origin_start.clone(),
+            origin_end: self.origin_end.clone(),
         })
     }
 }
@@ -219,11 +236,7 @@ impl Record {
                     value: None,
                 },
             }),
-            Mutation::DeleteRange(start, end) => Self::Interval(Interval {
-                start,
-                end,
-                sequence,
-            }),
+            Mutation::DeleteRange(start, end) => Self::Interval(Interval::new(start, end, sequence)),
         }
     }
 }

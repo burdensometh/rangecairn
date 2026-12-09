@@ -190,6 +190,10 @@ impl Server {
                     None => writeln!(output, "OK missing")?,
                 }
             }
+            Request::Explain(view, key) => {
+                let view = self.view(view)?;
+                operator::write_explain(output, view.explain(&key)?)?;
+            }
             Request::Lookup(view, keys) => {
                 let view = self.view(view)?;
                 let rows = view.lookup(&keys)?;

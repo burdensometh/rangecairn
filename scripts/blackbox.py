@@ -100,11 +100,52 @@ def fixture(binary, root):
         require(fields(timeline[0])["next"] == "6" and timeline[1].split()[1:3] == ["1", "6"], timeline)
         rest = client(binary, address, "timeline 6 10")
         require(fields(rest[0])["next"] == "-" and len(rest) == 3, rest)
+        explain_scenarios(binary, address)
     with service(binary, root) as (_, address):
         opened = fields(client(binary, address, "opened")[0])
         require(opened["replayed_batches"] == "0", opened)
         require(scan(client(binary, address, "scan latest fwd - - 20")) == expected, "fixture reopen")
         require(client(binary, address, "verify")[0].startswith("OK verify"), "SST verification")
+        # The original range extent must survive a process restart even though
+        # its fragments now live in separate level-2 tables.
+        reopened = client(binary, address, "explain latest 62")
+        require(reopened[0].startswith("OK explain range-deleted "), reopened)
+        require(any("origin 62:66" in line for line in reopened), reopened)
+        require(
+            client(binary, address, "explain latest 6a")[0].startswith("OK explain never-seen "),
+            "unknown key must classify as never-seen",
+        )
+
+
+def explain_scenarios(binary, address):
+    # 62 was put at seq 2, then hidden by the range delete 62:66 at seq 7.
+    deleted = client(binary, address, "explain latest 62")
+    require(deleted[0].startswith("OK explain range-deleted "), deleted)
+    events = deleted[1:]
+    require([line.split()[1] for line in events] == ["2", "7"], events)
+    require(events[1].startswith("EVENT 7 range-delete "), events)
+    require("fragment 62:63" in events[1] and "origin 62:66" in events[1], events)
+
+    # 64 was rewritten after the covering range delete, so it stays visible and
+    # the deciding sequence lists the put, delete, rewrite, second delete.
+    covered = client(binary, address, "explain latest 64")
+    require(covered[0].startswith("OK explain range-deleted "), covered)
+    require(
+        [line.split()[1] for line in covered[1:]] == ["4", "7", "8", "9"],
+        covered,
+    )
+    require(any(line.startswith("EVENT 8 put ") for line in covered[1:]), covered)
+
+    # 63 ends with a put (seq 10) newer than both range deletes.
+    visible = client(binary, address, "explain latest 63")
+    require(visible[0].startswith("OK explain visible "), visible)
+    require(visible[0].endswith(" 6c6174657374"), visible)
+
+    # 61 only ever received a put.
+    plain = client(binary, address, "explain latest 61")
+    require(plain[0] == "OK explain visible 10 1 41", plain)
+    require(len(plain) == 2 and plain[1].startswith("EVENT 1 put table-"), plain)
+    require(plain[1].endswith(" 41"), plain)
 
 
 def await_marker(marker):
