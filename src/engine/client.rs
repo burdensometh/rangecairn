@@ -118,6 +118,7 @@ fn frame_header(bytes: &[u8]) -> Result<Frame> {
     } else {
         match kind {
             "scan" | "lookup" => b"ROW ",
+            "diff" => b"CHANGE ",
             "tables" => b"TABLE ",
             "inventory" | "audit" => b"FILE ",
             "plan" => b"INPUT ",

@@ -1,3 +1,4 @@
+mod diff;
 mod lookup;
 mod sweep;
 
@@ -7,6 +8,8 @@ use std::sync::Arc;
 use crate::mem::{Bounds, Direction, Key, Memtable, Point, Row, Sequence, Version, MAX_KEY};
 use crate::table::Table;
 use crate::{corrupt, invalid, Result};
+
+pub use diff::{Change, ChangeKind, DiffPage, MAX_DIFF_CHANGES};
 
 use sweep::Sweep;
 

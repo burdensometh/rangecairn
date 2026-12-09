@@ -70,6 +70,84 @@ def scan(rows):
     return [(line.split()[2], line.split()[3]) for line in rows[1:]]
 
 
+def changes(rows):
+    """Parse CHANGE lines into (kind, key, old_state, old_value, new_state, new_value).
+
+    States are `present` or `absent`; a present side carries its sequence and
+    value hex, while an absent side prints `-` for each. Keeping both the state
+    and the value makes an empty value (`.`) distinct from an absent key.
+    """
+    parsed = []
+    for line in rows:
+        parts = line.split()
+        require(parts[0] == "CHANGE", line)
+        parsed.append(
+            (parts[1], parts[2], parts[4], parts[6], parts[8], parts[10])
+        )
+    return parsed
+
+
+def diff_snapshots(binary, root):
+    with service(binary, root) as (_, address):
+        client(binary, address, "batch +61=41 +62=42 +63=43 +64=44")
+        client(binary, address, "flush")
+        old = client(binary, address, "snapshot")[0].split()[2]
+        # Change 62, delete 63, add 65, and rewrite 64 with the same value
+        # after a covering range delete: the rewrite must not be reported.
+        client(binary, address, "batch +65=45 +62=4242 -63 ~64:65 +64=44")
+        client(binary, address, "flush")
+        new = client(binary, address, "snapshot")[0].split()[2]
+
+        full = client(binary, address, f"diff {old} {new} - - - 20")
+        full_header, full_rows = fields(full[0]), changes(full[1:])
+        require(full_header["old"] == "4" and full_header["new"] == "9", full_header)
+        require(len(full_rows) == 3 and full_header["next"] == "-", full)
+        require(
+            full_rows
+            == [
+                ("modified", "62", "present", "42", "present", "4242"),
+                ("deleted", "63", "present", "43", "absent", "-"),
+                ("added", "65", "absent", "-", "present", "45"),
+            ],
+            full_rows,
+        )
+
+        # Replaying the same pair one change per page must reproduce the full
+        # list exactly, with an exclusive cursor and no duplicate keys.
+        after, collected = "-", []
+        while True:
+            page = client(binary, address, f"diff {old} {new} - - {after} 1")
+            header = fields(page[0])
+            collected.extend(changes(page[1:]))
+            if header["next"] == "-":
+                require(header["more"] == "0", header)
+                break
+            after = header["next"]
+        require(collected == full_rows, collected)
+
+        # A bounded request sees only keys inside [62, 65).
+        bounded = changes(client(binary, address, f"diff {old} {new} 62 65 - 20")[1:])
+        require(
+            bounded
+            == [
+                ("modified", "62", "present", "42", "present", "4242"),
+                ("deleted", "63", "present", "43", "absent", "-"),
+            ],
+            bounded,
+        )
+
+        # Later writes and compactions do not disturb held snapshot IDs.
+        client(binary, address, "compact 0")
+        client(binary, address, "batch +62=6f74686572 +66=46")
+        client(binary, address, "flush")
+        client(binary, address, "compact 0")
+        require(changes(client(binary, address, f"diff {old} {new} - - - 20")[1:]) == full_rows, "held pair")
+        client(binary, address, f"drop {old}")
+        client(binary, address, f"drop {new}")
+    with service(binary, root) as (_, address):
+        require(client(binary, address, "get latest 62")[0].endswith(" 62 6f74686572"), "persisted")
+
+
 def fixture(binary, root):
     spec = ROOT / "fixtures" / "crossing.txt"
     expected_file = ROOT / "fixtures" / "crossing.expected"
@@ -231,6 +309,8 @@ def main():
         print("manifest publication and orphan recovery: OK")
         maintenance(binary, root / "maintenance")
         print("background maintenance pause, resume and durable flush: OK")
+        diff_snapshots(binary, root / "diff")
+        print("paged snapshot diff honouring values, deletions and cursors: OK")
 
 
 if __name__ == "__main__":

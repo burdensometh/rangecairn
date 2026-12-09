@@ -36,6 +36,7 @@ The latest scan returns the rewritten b and original c. The snapshot retains all
 | get | `VIEW KEY`. Returns one row or missing. |
 | lookup | `VIEW KEY [KEY ...]`. Returns one result for each input, preserving order and duplicates. |
 | scan | `VIEW fwd|rev LOWER UPPER LIMIT`. Returns rows in scan order and a flag for additional visible rows. |
+| diff | `OLD NEW LOWER UPPER AFTER LIMIT`. Pages the keys whose visible value differs between two snapshots, reporting each key's kind plus its old and new row as the snapshots report them. |
 | snapshot | Returns a process-local snapshot ID, committed sequence, and manifest generation. |
 | drop | Releases the supplied snapshot ID. |
 | flush | Writes the current active generation and advances the durable floor. |
@@ -49,6 +50,8 @@ The latest scan returns the rewritten b and original c. The snapshot retains all
 | shutdown | Stops the loopback service. |
 
 Use `latest` or a numeric snapshot ID for VIEW. Encode keys and values with hexadecimal digits and use `.` for empty bytes. Use `-` for an unbounded scan or compaction bound. The `stream IP:PORT` client reads one request per stdin line and retains the same connection across replies. The Rust library exposes the database, mutations and snapshot reads directly.
+
+A diff fixes two snapshots when it starts: pass both snapshot IDs together and keep reusing them, while `AFTER` (exclusive) carries the page cursor from one reply to the next. `LOWER` is inclusive, `UPPER` exclusive, and both may be `-`. Each page replies `OK diff COUNT old=SEQ new=SEQ next=CURSOR more=FLAG` and then one line per changed key: `CHANGE KIND KEY OLD present SEQ VALUE NEW present SEQ VALUE`, where either side may instead read `absent - -`. Kinds are `added`, `modified` and `deleted`; the old and new values are exactly each snapshot's own visible row, so a missing key differs from a present empty value. A key is reported only when its visible value bytes differ, so a delete followed by a rewrite of the same value is not reported. Because the pair is held, later commits, flushes and compactions cannot move the answers, and concatenating pages yields every changed key once in order without gaps. `more` is set only when a later key genuinely differs; when it is `0`, `next` is `-` and the range is finished. Release both snapshots with `drop` when done.
 
 The service binds loopback and uses an exclusive OS file lock on OWNER. It accepts independent clients on the same host. Database directories should be dedicated to the engine. Foreground flush serializes writes. A merge builds outside the state lock and leaves the current generation available. Manual flush and merge support resource limits. Optional background maintenance uses thresholds specified as `--maintain default` or `--maintain BYTES,L0,L1,collect`.
 

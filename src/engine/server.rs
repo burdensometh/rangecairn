@@ -209,6 +209,26 @@ impl Server {
                     protocol::write_row(output, row, "ROW ")?;
                 }
             }
+            Request::Diff(old_view, new_view, bounds, after, limit) => {
+                let old = self.view(old_view)?;
+                let new = self.view(new_view)?;
+                let page = old.diff(&new, &bounds, after.as_deref(), limit)?;
+                let next = match &page.next {
+                    Some(key) => protocol::write_hex_str(key),
+                    None => "-".to_owned(),
+                };
+                writeln!(
+                    output,
+                    "OK diff {} old={} new={} next={next} more={}",
+                    page.changes.len(),
+                    old.sequence(),
+                    new.sequence(),
+                    u8::from(page.more)
+                )?;
+                for change in page.changes {
+                    protocol::write_change(output, change)?;
+                }
+            }
             Request::Snapshot => {
                 let snapshot = db.snapshot()?;
                 let seq = snapshot.sequence();

@@ -14,6 +14,7 @@ pub(super) enum Request {
     Get(Selector, Vec<u8>),
     Lookup(Selector, Vec<Vec<u8>>),
     Scan(Selector, Direction, Bounds, usize),
+    Diff(Selector, Selector, Bounds, Option<Vec<u8>>, usize),
     Snapshot,
     Drop(u64),
     Flush,
@@ -58,6 +59,15 @@ impl Request {
                 let bounds = bounds(&mut parts)?;
                 let limit = number(required(&mut parts, "limit")?, "limit")?;
                 Self::Scan(view, direction, bounds, limit)
+            }
+            "diff" => {
+                // diff OLD NEW LOWER UPPER AFTER LIMIT
+                let old = selector(&mut parts)?;
+                let new = selector(&mut parts)?;
+                let bounds = bounds(&mut parts)?;
+                let after = bound(required(&mut parts, "after cursor")?)?;
+                let limit = number(required(&mut parts, "limit")?, "limit")?;
+                Self::Diff(old, new, bounds, after, limit)
             }
             "snapshot" => Self::Snapshot,
             "drop" => Self::Drop(number(required(&mut parts, "snapshot")?, "snapshot")?),
@@ -211,6 +221,34 @@ pub(super) fn write_row(output: &mut impl Write, row: Row, prefix: &str) -> Resu
     Ok(())
 }
 
+/// `CHANGE <kind> <key> OLD <state> <seq> <value> NEW <state> <seq> <value>`
+///
+/// A state is `present` or `absent`; an absent side prints `-` for both the
+/// sequence and the value so an empty value (`.` hex) stays unambiguous.
+pub(super) fn write_change(
+    output: &mut impl Write,
+    change: crate::engine::Change,
+) -> Result<()> {
+    write!(output, "CHANGE {} ", change.kind.name())?;
+    write_hex(output, &change.key)?;
+    write_side(output, "OLD", change.old)?;
+    write_side(output, "NEW", change.new)?;
+    output.write_all(b"\n")?;
+    Ok(())
+}
+
+fn write_side(output: &mut impl Write, label: &str, row: Option<Row>) -> Result<()> {
+    write!(output, " {label} ")?;
+    match row {
+        Some(row) => {
+            write!(output, "present {} ", row.sequence)?;
+            write_hex(output, &row.value)
+        }
+        None => output.write_all(b"absent - -"),
+    }?;
+    Ok(())
+}
+
 pub(super) fn write_hex(output: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     if bytes.is_empty() {
         return output.write_all(b".");
@@ -224,6 +262,18 @@ pub(super) fn write_hex(output: &mut impl Write, bytes: &[u8]) -> io::Result<()>
         output.write_all(&buffer[..block.len() * 2])?;
     }
     Ok(())
+}
+
+pub(super) fn write_hex_str(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return ".".to_owned();
+    }
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        text.push(HEX[usize::from(byte >> 4)] as char);
+        text.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+    text
 }
 
 pub(super) fn read_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> Result<bool> {

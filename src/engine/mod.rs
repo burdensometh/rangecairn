@@ -15,5 +15,7 @@ pub use maintenance::{MaintenancePolicy, MaintenanceStatus};
 
 pub use crate::compaction::{MergeCandidate, MergePreview, MergeReport, SelectionReason};
 pub use crate::recovery::{AuditReport, FileKind, InventoryFile, OpenReport};
-pub use crate::visibility::{Scan, Snapshot};
+pub use crate::visibility::{
+    Change, ChangeKind, DiffPage, Scan, Snapshot, MAX_DIFF_CHANGES,
+};
 pub use crate::wal::{ReplayReport, WalBatch, WalTimeline};
