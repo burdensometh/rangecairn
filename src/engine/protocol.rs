@@ -25,6 +25,7 @@ pub(super) enum Request {
     Maintenance(MaintenanceRequest),
     Collect,
     Status,
+    Backlog,
     Tables,
     Opened,
     Verify,
@@ -77,6 +78,7 @@ impl Request {
             }
             "collect" => Self::Collect,
             "status" => Self::Status,
+            "backlog" => Self::Backlog,
             "tables" => Self::Tables,
             "opened" => Self::Opened,
             "verify" => Self::Verify,

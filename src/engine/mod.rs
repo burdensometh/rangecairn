@@ -9,7 +9,9 @@ mod server;
 mod tuning;
 
 pub use cli::command_line;
-pub use database::{Commit, Database, FlushReport, Options, StateReport, TableInfo, Verification};
+pub use database::{
+    BacklogReport, Commit, Database, FlushReport, Options, StateReport, TableInfo, Verification,
+};
 pub use fault::{FaultPoint, Observer};
 pub use maintenance::{MaintenancePolicy, MaintenanceStatus};
 

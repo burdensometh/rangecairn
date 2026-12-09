@@ -15,7 +15,8 @@ use super::server::{self, ServerOptions};
 use super::tuning;
 
 const USAGE: &str = "rangecairn serve DIR [--addr IP:PORT] [--block-bytes N] [--merge-keys N]\n\
-    [--active-bytes N] [--merge-bytes N] [--clients N] [--snapshots N]\n\
+    [--active-bytes N] [--merge-bytes N] [--pending-generations N] [--pending-bytes N]\n\
+    [--retry-after-ms N] [--clients N] [--snapshots N]\n\
     [--maintain default|BYTES,L0,L1[,collect|keep]] [--crash POINT | --gate POINT]\n\
 rangecairn request IP:PORT COMMAND [ARG ...]\n\
 rangecairn stream IP:PORT\n\
@@ -119,6 +120,15 @@ impl ServeArguments {
                 "--merge-keys" => db.merge_keys = number(&value, "merge key target")?,
                 "--active-bytes" => db.max_active_bytes = number(&value, "active byte limit")?,
                 "--merge-bytes" => db.max_merge_bytes = number(&value, "merge byte limit")?,
+                "--pending-generations" | "--max-pending-generations" | "--flush-queue" => {
+                    db.max_pending_generations = number(&value, "pending generation limit")?
+                }
+                "--pending-bytes" | "--max-pending-bytes" | "--backlog-bytes" => {
+                    db.max_pending_bytes = number(&value, "pending byte limit")?
+                }
+                "--retry-after-ms" | "--retry-after" => {
+                    db.retry_after_ms = number(&value, "retry-after hint")?
+                }
                 "--crash" | "--gate" => {
                     if !matches!(control, Control::None) {
                         return Err(invalid("specify one crash or gate point"));

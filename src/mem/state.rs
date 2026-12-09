@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
+use std::sync::Arc;
 
 use super::{Bounds, Interval, Key, Mutation, Point, Record, Sequence, Stamp, Version};
 
@@ -59,6 +60,38 @@ impl Memtable {
 
     pub(crate) fn high(&self) -> Sequence {
         self.high
+    }
+
+    /// Merge the immutable generations that make up the un-durable WAL tail. Layers must
+    /// be supplied oldest-first: frozen flush generations (in flush order) followed by the
+    /// writable active generation. Sequence ranges across layers are disjoint and ordered,
+    /// so concatenating per-key version vectors yields the same logical memtable as replaying
+    /// the committed WAL tail.
+    pub(crate) fn merged(layers: &[&Arc<Memtable>]) -> Memtable {
+        let mut merged = Memtable::default();
+        for layer in layers {
+            merged.operations += layer.operations;
+            merged.bytes += layer.bytes;
+            merged.high = merged.high.max(layer.high);
+            for (key, versions) in &layer.keys {
+                merged
+                    .keys
+                    .entry(key.clone())
+                    .or_default()
+                    .extend(versions.iter().cloned());
+            }
+            for (start, ranges) in &layer.intervals {
+                merged
+                    .intervals
+                    .entry(start.clone())
+                    .or_default()
+                    .extend(ranges.iter().cloned());
+            }
+        }
+        for versions in merged.keys.values_mut() {
+            versions.sort_by_key(|version| version.sequence);
+        }
+        merged
     }
 
     pub(crate) fn point(&self, key: &[u8], cutoff: Sequence) -> Option<Version> {

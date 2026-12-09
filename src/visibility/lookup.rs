@@ -15,8 +15,18 @@ impl Snapshot {
         }
         let layout = Layout::new(input);
         let keys: Vec<_> = layout.groups.iter().map(|group| group.key).collect();
-        let mut newest: Vec<_> = keys.iter().map(|key| self.mem.point(key, self.cutoff)).collect();
-        let mut covering: Vec<_> = keys.iter().map(|key| self.mem.covering(key, self.cutoff)).collect();
+        let mut newest: Vec<Option<Version>> = vec![None; keys.len()];
+        let mut covering: Vec<Option<Sequence>> = vec![None; keys.len()];
+        for mem in &self.mems {
+            for (slot, key) in newest.iter_mut().zip(keys.iter()) {
+                if let Some(version) = mem.point(key, self.cutoff) {
+                    super::update(slot, version)?;
+                }
+            }
+            for (slot, key) in covering.iter_mut().zip(keys.iter()) {
+                *slot = (*slot).max(mem.covering(key, self.cutoff));
+            }
+        }
 
         for table in &self.tables {
             table.lookup_points(&keys, self.cutoff, &mut newest)?;

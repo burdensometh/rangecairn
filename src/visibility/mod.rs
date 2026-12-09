@@ -16,7 +16,11 @@ pub(crate) const MAX_SCAN_ROWS: usize = 100_000;
 pub struct Snapshot {
     pub(crate) cutoff: Sequence,
     pub(crate) epoch: u64,
-    pub(crate) mem: Arc<Memtable>,
+    /// Immutable memtable layers visible at this cutoff, oldest generation first and the
+    /// writable active generation last. A flush freezes a generation and swaps in a fresh
+    /// active table without publishing its SST yet, so snapshots must keep reading the
+    /// frozen layer until its table is published.
+    pub(crate) mems: Vec<Arc<Memtable>>,
     pub(crate) tables: Vec<Arc<Table>>,
 }
 
@@ -39,7 +43,12 @@ impl Snapshot {
         if key.len() > MAX_KEY {
             return Err(invalid("key exceeds 1024 bytes"));
         }
-        let mut newest = self.mem.point(key, self.cutoff);
+        let mut newest: Option<Version> = None;
+        for mem in &self.mems {
+            if let Some(version) = mem.point(key, self.cutoff) {
+                update(&mut newest, version)?;
+            }
+        }
         for table in &self.tables {
             if let Some(version) = table.point(key, self.cutoff)? {
                 update(&mut newest, version)?;
@@ -51,7 +60,10 @@ impl Snapshot {
         if version.value.is_none() {
             return Ok(None);
         }
-        let mut covering = self.mem.covering(key, self.cutoff);
+        let mut covering: Option<Sequence> = None;
+        for mem in &self.mems {
+            covering = covering.max(mem.covering(key, self.cutoff));
+        }
         for table in &self.tables {
             covering = covering.max(table.covering(key, self.cutoff)?);
         }
@@ -71,8 +83,13 @@ impl Snapshot {
             return Ok(result);
         }
         let mut points = BTreeMap::new();
-        ingest(&mut points, self.mem.points(bounds, self.cutoff))?;
-        let mut intervals = self.mem.intervals(bounds, self.cutoff);
+        for mem in &self.mems {
+            ingest(&mut points, mem.points(bounds, self.cutoff))?;
+        }
+        let mut intervals = Vec::new();
+        for mem in &self.mems {
+            intervals.extend(mem.intervals(bounds, self.cutoff));
+        }
         for table in &self.tables {
             ingest(&mut points, table.points(bounds, self.cutoff)?)?;
             intervals.extend(table.intervals(bounds, self.cutoff)?);

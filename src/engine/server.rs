@@ -254,11 +254,23 @@ impl Server {
                 let report = db.status()?;
                 writeln!(
                     output,
-                    "OK status epoch={} sequence={} floor={} active_ops={} active_bytes={} wal_bytes={} l0={} l1={} l2={} retired={} pinned={} block_reads={} writable={}",
+                    "OK status epoch={} sequence={} floor={} active_ops={} active_bytes={} wal_bytes={} l0={} l1={} l2={} retired={} pinned={} block_reads={} writable={} pending_gens={} pending_bytes={} flush_watermark={} retry_after_ms={}",
                     report.epoch, report.sequence, report.floor, report.active_operations,
                     report.active_bytes, report.wal_bytes, report.level_files[0], report.level_files[1],
                     report.level_files[2], report.retired_files, report.pinned_files, report.block_reads,
-                    u8::from(report.writable)
+                    u8::from(report.writable), report.pending_generations, report.pending_bytes,
+                    report.flush_watermark, report.retry_after_ms
+                )?;
+            }
+            Request::Backlog => {
+                let report = db.backlog()?;
+                writeln!(
+                    output,
+                    "OK backlog sequence={} floor={} active_ops={} active_bytes={} pending_gens={} pending_bytes={} flush_watermark={} next_table_id={} max_active_bytes={} max_pending_generations={} max_pending_bytes={} retry_after_ms={} writable={}",
+                    report.sequence, report.floor, report.active_operations, report.active_bytes,
+                    report.pending_generations, report.pending_bytes, report.flush_watermark,
+                    report.next_table_id, report.max_active_bytes, report.max_pending_generations,
+                    report.max_pending_bytes, report.retry_after_ms, u8::from(report.writable)
                 )?;
             }
             Request::Tables => {
