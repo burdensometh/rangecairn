@@ -94,12 +94,16 @@ impl Wal {
         Ok(stamp)
     }
 
-    pub(crate) fn inspect(
+    /// Inspect at most `valid_bytes` of the WAL. The open writer uses this to
+    /// ignore a torn final frame it has logically trimmed but not yet removed
+    /// from the physical file.
+    pub(crate) fn inspect_bounded(
         dir: &Path,
+        valid_bytes: Option<u64>,
         apply: impl FnMut(Stamp, Vec<Mutation>) -> Result<()>,
     ) -> Result<ReplayReport> {
         let mut file = File::open(dir.join(NAME))?;
-        replay::read(&mut file, 0, apply)
+        replay::read_bounded(&mut file, 0, valid_bytes, apply)
     }
 
     pub(crate) fn validate(operations: &[Mutation]) -> Result<()> {

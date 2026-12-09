@@ -1,4 +1,5 @@
-use std::collections::BTreeSet;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -9,9 +10,115 @@ use crate::recovery::{self, Catalog, OpenReport};
 use crate::table::{self, BuildOptions, Table};
 use crate::visibility::Snapshot;
 use crate::wal::Wal;
-use crate::{invalid, Error, Result};
+use crate::{corrupt, invalid, Error, Result};
 
 use super::{FaultPoint, Observer};
+
+/// Counts the snapshots that still read each committed sequence. Compaction
+/// may only reclaim history older than the oldest retained snapshot.
+#[derive(Default, Debug)]
+pub struct Retention {
+    guard: Mutex<RetentionState>,
+}
+
+#[derive(Default, Debug)]
+struct RetentionState {
+    readers: BTreeMap<Sequence, u64>,
+    next_ticket: u64,
+}
+
+/// One held read view. Releasing it returns its sequence to the pool.
+pub struct Retained<'a> {
+    retention: &'a Retention,
+    sequence: Sequence,
+}
+
+/// Owned form of [`Retained`] for registries that cannot carry a lifetime.
+/// Holding the `Arc` keeps the shared counters alive independently of the
+/// database reference, with no raw pointers required.
+pub struct RetentionGuard {
+    retention: Arc<Retention>,
+    sequence: Sequence,
+    released: bool,
+}
+
+impl Retention {
+    fn retain(self: &Arc<Self>, sequence: Sequence) -> Result<Retained<'_>> {
+        let mut state = self
+            .guard
+            .lock()
+            .map_err(|_| Error::Closed("retention lock poisoned".into()))?;
+        state.next_ticket = state
+            .next_ticket
+            .checked_add(1)
+            .ok_or_else(|| invalid("snapshot ticket exhausted"))?;
+        *state.readers.entry(sequence).or_insert(0) += 1;
+        Ok(Retained {
+            retention: self,
+            sequence,
+        })
+    }
+
+    fn release(&self, sequence: Sequence) -> Result<()> {
+        let mut state = self
+            .guard
+            .lock()
+            .map_err(|_| Error::Closed("retention lock poisoned".into()))?;
+        match state.readers.entry(sequence) {
+            Entry::Occupied(mut slot) => {
+                let count = slot.get_mut();
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    slot.remove();
+                }
+                Ok(())
+            }
+            // A guard whose entry was already removed has no pin left to undo.
+            Entry::Vacant(_) => Ok(()),
+        }
+    }
+
+    /// Lowest sequence any retained snapshot still reads, if one exists.
+    pub(crate) fn oldest(&self) -> Option<Sequence> {
+        self.guard
+            .lock()
+            .ok()
+            .and_then(|state| state.readers.keys().next().copied())
+    }
+}
+
+impl Retained<'_> {
+    /// Sequence this snapshot reads through.
+    pub fn sequence(&self) -> Sequence {
+        self.sequence
+    }
+}
+
+impl Drop for Retained<'_> {
+    fn drop(&mut self) {
+        let _ = self.retention.release(self.sequence);
+    }
+}
+
+impl RetentionGuard {
+    /// Release the pin ahead of drop. Idempotent.
+    pub fn release(&mut self) -> Result<()> {
+        if self.released {
+            return Ok(());
+        }
+        self.retention.release(self.sequence)?;
+        self.released = true;
+        Ok(())
+    }
+}
+
+impl Drop for RetentionGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            let _ = self.retention.release(self.sequence);
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -104,6 +211,7 @@ pub struct Database {
     options: Options,
     observer: Observer,
     state: Mutex<State>,
+    retention: Arc<Retention>,
     maintenance: Mutex<()>,
     opened: OpenReport,
     _owner: File,
@@ -151,6 +259,7 @@ impl Database {
             options,
             observer,
             state: Mutex::new(state),
+            retention: Arc::new(Retention::default()),
             maintenance: Mutex::new(()),
             opened: recovered.report,
             _owner: recovered.owner,
@@ -159,6 +268,37 @@ impl Database {
 
     pub fn opened(&self) -> &OpenReport {
         &self.opened
+    }
+
+    /// Snapshot retention tracker used to bound what compaction may reclaim.
+    pub fn retention(&self) -> Arc<Retention> {
+        Arc::clone(&self.retention)
+    }
+
+    /// Pin a committed sequence so history it can still read survives
+    /// compaction. Returns an owned guard for registries without lifetimes.
+    pub fn pin(self: &Arc<Self>, sequence: Sequence) -> Result<RetentionGuard> {
+        self.retention.retain(sequence)?;
+        Ok(RetentionGuard {
+            retention: Arc::clone(&self.retention),
+            sequence,
+            released: false,
+        })
+    }
+
+    /// Pin the current committed view so its history survives compaction. The
+    /// returned guard releases the pin on drop.
+    pub fn retain_snapshot(&self) -> Result<(Snapshot, Retained<'_>)> {
+        let snapshot = self.snapshot()?;
+        let retained = self.retention.retain(snapshot.sequence())?;
+        Ok((snapshot, retained))
+    }
+
+    /// Explicitly release a pin previously created through the retention
+    /// tracker. Dropping the guard performs the same release.
+    pub fn release_snapshot(&self, retained: Retained<'_>) -> Result<()> {
+        let sequence = retained.sequence;
+        self.retention.release(sequence)
     }
 
     pub fn snapshot(&self) -> Result<Snapshot> {
@@ -242,7 +382,7 @@ impl Database {
 
     pub fn compact(&self, level: u8, bounds: &Bounds) -> Result<Option<MergeReport>> {
         let _maintenance = self.maintain()?;
-        let (plan, first_id) = {
+        let (plan, first_id, safe, outside) = {
             let state = self.lock()?;
             state.require_writable()?;
             let plan = compaction::select(
@@ -255,7 +395,15 @@ impl Database {
             let Some(plan) = plan else {
                 return Ok(None);
             };
-            (plan, state.catalog.next_id)
+            let input_ids = compaction::input_ids(&plan);
+            let safe = self.retention.oldest().unwrap_or(state.visible);
+            let outside = state
+                .tables
+                .iter()
+                .filter(|table| !input_ids.contains(&table.meta().id))
+                .cloned()
+                .collect::<Vec<_>>();
+            (plan, state.catalog.next_id, safe, outside)
         };
 
         let built = compaction::build(
@@ -264,6 +412,8 @@ impl Database {
             plan,
             self.options.merge_keys,
             self.options.blocks(),
+            safe,
+            &outside,
             &self.observer,
         )?;
 
@@ -303,6 +453,23 @@ impl Database {
             || !inputs.iter().all(|id| state.tables.iter().any(|table| table.meta().id == *id))
         {
             return Err(Error::Stale("compaction inputs no longer match the manifest".into()));
+        }
+        // When garbage collection removes every input record the merge
+        // publishes no replacement files. The surviving tables must still
+        // reach the durable floor, otherwise the manifest would lose it.
+        if built.tables.is_empty() {
+            let floor = state.catalog.floor;
+            let floor_survives = state
+                .catalog
+                .tables
+                .iter()
+                .filter(|meta| !inputs.contains(&meta.id))
+                .any(|meta| meta.last_seq == floor);
+            if !floor_survives {
+                return Err(corrupt(
+                    "compaction reclaimed the only tables reaching the durable floor",
+                ));
+            }
         }
         let next_id = first_id
             .checked_add(built.tables.len() as u64)
@@ -414,6 +581,7 @@ impl Database {
             &state.tables,
             &state.retired.iter().map(|entry| entry.id).collect(),
             state.visible,
+            state.wal.bytes(),
         )
     }
 

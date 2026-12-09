@@ -1,3 +1,4 @@
+mod garbage;
 mod partition;
 mod report;
 mod plan;
@@ -69,10 +70,19 @@ pub(crate) fn build(
     plan: Plan,
     target_keys: usize,
     block: BuildOptions,
+    safe: crate::mem::Sequence,
+    outside: &[Arc<Table>],
     observer: &Observer,
 ) -> Result<Built> {
     observer.notify(FaultPoint::MergeCaptured)?;
-    let records = materialize(&plan)?;
+    let raw = materialize(&plan)?;
+    let floor = plan_floor(&plan);
+    let mut records = garbage::filter(raw, safe, &plan.inputs, outside)?;
+    preserve_floor_anchor(&mut records, &plan, outside, floor)?;
+    if records.empty() {
+        observer.notify(FaultPoint::MergeBuilt)?;
+        return Ok(Built { tables: Vec::new(), plan });
+    }
     let partitions = partition::split(records, target_keys)?;
     let mut tables = Vec::with_capacity(partitions.len());
     let result = (|| {
@@ -83,7 +93,7 @@ pub(crate) fn build(
                 .ok_or_else(|| invalid("table identity exhausted"))?;
             tables.push(Arc::new(table::build(dir, id, plan.destination, records, block)?));
         }
-        validate_output(&plan, &tables)?;
+        validate_output(&tables)?;
         observer.notify(FaultPoint::MergeBuilt)?;
         Ok(())
     })();
@@ -94,6 +104,57 @@ pub(crate) fn build(
     }
 
     Ok(Built { tables, plan })
+}
+
+fn plan_floor(plan: &Plan) -> crate::mem::Sequence {
+    plan.inputs
+        .iter()
+        .map(|table| table.meta().last_seq)
+        .max()
+        .expect("compaction plan has at least one input")
+}
+
+/// The manifest requires some live table to reach the durable floor. When
+/// garbage collection would remove every record carrying the floor sequence
+/// and no untouched table reaches it either, keep one floor-sequence record so
+/// the replacement output still anchors the floor. The retained record is a
+/// genuinely committed operation, so reads stay unchanged.
+fn preserve_floor_anchor(
+    records: &mut Frozen,
+    plan: &Plan,
+    outside: &[Arc<Table>],
+    floor: crate::mem::Sequence,
+) -> Result<()> {
+    let outside_reaches_floor = outside
+        .iter()
+        .any(|table| table.meta().last_seq == floor);
+    if outside_reaches_floor {
+        return Ok(());
+    }
+    let output_reaches_floor = records
+        .points
+        .iter()
+        .any(|point| point.version.sequence == floor)
+        || records
+            .intervals
+            .iter()
+            .any(|interval| interval.sequence == floor);
+    if output_reaches_floor {
+        return Ok(());
+    }
+    let raw = materialize(plan)?;
+    if let Some(anchor) = raw.points.into_iter().find(|point| point.version.sequence == floor) {
+        records.points.push(anchor);
+        records.points.sort_unstable_by(Point::compare);
+        records.points.dedup();
+        return Ok(());
+    }
+    if let Some(anchor) = raw.intervals.into_iter().find(|interval| interval.sequence == floor) {
+        records.intervals.push(anchor);
+        records.intervals.sort_unstable_by(Interval::compare);
+        records.intervals.dedup();
+    }
+    Ok(())
 }
 
 fn materialize(plan: &Plan) -> Result<Frozen> {
@@ -121,15 +182,13 @@ fn materialize(plan: &Plan) -> Result<Frozen> {
     Ok(output)
 }
 
-fn validate_output(plan: &Plan, tables: &[Arc<Table>]) -> Result<()> {
+fn validate_output(tables: &[Arc<Table>]) -> Result<()> {
     if tables.is_empty() {
         return Err(corrupt("compaction produced no files"));
     }
-    let high = tables.iter().map(|table| table.meta().last_seq).max();
-    let expected_high = plan.inputs.iter().map(|table| table.meta().last_seq).max();
-    if high != expected_high {
-        return Err(corrupt("compaction lost the highest sequence"));
-    }
+    // Note: the highest input sequence need not survive — garbage collection is
+    // allowed to drop a tombstone once nothing remains for it to hide. The
+    // durable-floor invariant is enforced separately when the manifest advances.
     for pair in tables.windows(2) {
         if !pair[0].meta().span.before(&pair[1].meta().span) {
             return Err(corrupt("compaction produced overlapping outputs"));

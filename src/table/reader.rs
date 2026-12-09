@@ -170,7 +170,7 @@ impl Table {
         Ok(())
     }
 
-    pub(super) fn point_entries(&self) -> &[IndexEntry] {
+    pub(crate) fn point_entries(&self) -> &[IndexEntry] {
         &self.index.points
     }
 

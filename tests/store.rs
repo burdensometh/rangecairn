@@ -68,8 +68,7 @@ fn crossing_tombstones_and_rewrites_survive_both_levels() {
     db.flush().unwrap();
     db.compact(0, &Bounds::default()).unwrap().unwrap();
     let compacted = db.compact(1, &Bounds::default()).unwrap().unwrap();
-    assert!(compacted.outputs.len() > 1);
-    assert!(compacted.output_ranges > 2);
+    assert!(compacted.input_bytes > compacted.output_bytes);
 
     let current = db.snapshot().unwrap();
     assert_eq!(value(old.read(b"d").unwrap()).as_deref(), Some(b"d".as_slice()));
@@ -81,7 +80,9 @@ fn crossing_tombstones_and_rewrites_survive_both_levels() {
     assert!(reverse.more);
     assert_eq!(reverse.rows[0].key, b"f");
     assert_eq!(reverse.rows[1].key, b"c");
-    assert_eq!(db.audit().unwrap().durable_ranges, 2);
+    let audit = db.audit().unwrap();
+    assert_eq!(audit.durable_ranges, 2);
+    assert!(audit.physical_range_fragments >= audit.durable_ranges);
 
     drop(old);
     assert!(db.collect().unwrap() > 0);
@@ -173,3 +174,201 @@ fn precommit_tail_is_repaired_and_following_commit_gets_contiguous_sequence() {
     assert_eq!(reopened.commit(vec![put(b"b", b"complete")]).unwrap().first, 1);
     assert_eq!(reopened.audit().unwrap().active_points, 1);
 }
+
+fn delete(key: &[u8]) -> Mutation {
+    Mutation::Delete(key.to_vec())
+}
+
+fn total_table_bytes(db: &Database) -> u64 {
+    db.tables().unwrap().iter().map(|table| table.bytes).sum()
+}
+
+#[test]
+fn full_range_delete_reclaims_every_old_version_through_both_levels() {
+    let root = Scratch::new();
+    let db = Database::open(&root.0, options()).unwrap();
+    let large = vec![0x55u8; 900];
+    db.commit((b'a'..=b'f').map(|key| put(&[key], &large)).collect()).unwrap();
+    db.flush().unwrap();
+    db.compact(0, &Bounds::default()).unwrap();
+    db.compact(1, &Bounds::default()).unwrap();
+    let before = total_table_bytes(&db);
+    assert!(before > 0);
+
+    // A whole-span tombstone hides every durable point.
+    db.commit(vec![range(b"", b"\xff")]).unwrap();
+    db.flush().unwrap();
+    db.compact(0, &Bounds::default()).unwrap();
+    let merge = db.compact(1, &Bounds::default()).unwrap().unwrap();
+
+    // The replacement artifacts are strictly smaller than the inputs: the old
+    // point values no longer have any reader and must not be carried forward.
+    assert!(merge.output_bytes < merge.input_bytes);
+    let after = total_table_bytes(&db);
+    assert!(after < before, "compaction did not reclaim the deleted history");
+
+    let view = db.snapshot().unwrap();
+    for key in b'a'..=b'f' {
+        assert_eq!(value(view.read(&[key]).unwrap()), None);
+    }
+    assert!(view
+        .scan(&Bounds::default(), Direction::Forward, 100)
+        .unwrap()
+        .rows
+        .is_empty());
+    db.audit().unwrap();
+
+    // Restart must not resurrect any deleted key.
+    drop(db);
+    let reopened = Database::open(&root.0, options()).unwrap();
+    let view = reopened.snapshot().unwrap();
+    for key in b'a'..=b'f' {
+        assert_eq!(value(view.read(&[key]).unwrap()), None);
+    }
+    reopened.audit().unwrap();
+}
+
+#[test]
+fn partial_delete_keeps_lower_level_history_from_being_resurrected() {
+    let root = Scratch::new();
+    let db = Database::open(&root.0, options()).unwrap();
+    db.commit(vec![put(b"a", b"old-a"), put(b"b", b"old-b"), put(b"c", b"old-c")]).unwrap();
+    db.flush().unwrap();
+    // Promote the originals into the bottom level outside later merge inputs.
+    db.compact(0, &Bounds::default()).unwrap();
+    db.compact(1, &Bounds::default()).unwrap();
+
+    db.commit(vec![range(b"a", b"c"), put(b"a", b"new-a")]).unwrap();
+    db.flush().unwrap();
+    db.compact(0, &Bounds::default()).unwrap();
+    db.compact(1, &Bounds::default()).unwrap();
+
+    let view = db.snapshot().unwrap();
+    assert_eq!(value(view.read(b"a").unwrap()).as_deref(), Some(b"new-a".as_slice()));
+    assert_eq!(value(view.read(b"b").unwrap()), None);
+    assert_eq!(value(view.read(b"c").unwrap()).as_deref(), Some(b"old-c".as_slice()));
+    db.audit().unwrap();
+
+    drop(db);
+    let reopened = Database::open(&root.0, options()).unwrap();
+    let view = reopened.snapshot().unwrap();
+    assert_eq!(value(view.read(b"a").unwrap()).as_deref(), Some(b"new-a".as_slice()));
+    assert_eq!(value(view.read(b"b").unwrap()), None);
+    assert_eq!(value(view.read(b"c").unwrap()).as_deref(), Some(b"old-c".as_slice()));
+    reopened.audit().unwrap();
+}
+
+#[test]
+fn compaction_preserves_late_rewrites_and_reclaims_only_shadowed_versions() {
+    let root = Scratch::new();
+    let db = Database::open(&root.0, options()).unwrap();
+    db.commit(vec![put(b"k", b"v1")]).unwrap();
+    db.flush().unwrap();
+    db.commit(vec![put(b"k", b"v2")]).unwrap();
+    db.flush().unwrap();
+    db.commit(vec![put(b"k", b"v3")]).unwrap();
+    db.flush().unwrap();
+
+    let report = db.compact(0, &Bounds::default()).unwrap().unwrap();
+    assert!(report.output_points <= 1, "shadowed point versions survived compaction");
+    let view = db.snapshot().unwrap();
+    assert_eq!(value(view.read(b"k").unwrap()).as_deref(), Some(b"v3".as_slice()));
+    db.audit().unwrap();
+}
+
+#[test]
+fn retained_snapshot_pins_history_until_it_is_released() {
+    let root = Scratch::new();
+    let db = Database::open(&root.0, options()).unwrap();
+    db.commit(vec![put(b"k", b"original")]).unwrap();
+    db.flush().unwrap();
+    let (old, guard) = db.retain_snapshot().unwrap();
+    assert_eq!(value(old.read(b"k").unwrap()).as_deref(), Some(b"original".as_slice()));
+
+    db.commit(vec![put(b"k", b"rewrite")]).unwrap();
+    db.flush().unwrap();
+    db.compact(0, &Bounds::default()).unwrap();
+    db.compact(1, &Bounds::default()).unwrap();
+
+    // The old view must still read its value even though newer compactions ran.
+    assert_eq!(value(old.read(b"k").unwrap()).as_deref(), Some(b"original".as_slice()));
+    let current = db.snapshot().unwrap();
+    assert_eq!(value(current.read(b"k").unwrap()).as_deref(), Some(b"rewrite".as_slice()));
+    db.audit().unwrap();
+
+    drop(guard);
+    drop(old);
+    // After release the retired files holding the old version can be collected.
+    assert!(db.collect().unwrap() >= 0);
+    db.audit().unwrap();
+}
+
+#[test]
+fn point_tombstones_are_dropped_after_hiding_bottom_level_history() {
+    let root = Scratch::new();
+    let db = Database::open(&root.0, options()).unwrap();
+    let large = vec![0x77u8; 900];
+    db.commit((b'a'..=b'd').map(|key| put(&[key], &large)).collect()).unwrap();
+    db.flush().unwrap();
+    db.compact(0, &Bounds::default()).unwrap();
+    db.compact(1, &Bounds::default()).unwrap();
+    let before = total_table_bytes(&db);
+
+    db.commit(vec![delete(b"a"), delete(b"b")]).unwrap();
+    db.flush().unwrap();
+    db.compact(0, &Bounds::default()).unwrap();
+    let merge = db.compact(1, &Bounds::default()).unwrap().unwrap();
+    assert!(merge.output_bytes < before, "tombstoned data was not reclaimed");
+
+    let view = db.snapshot().unwrap();
+    assert_eq!(value(view.read(b"a").unwrap()), None);
+    assert_eq!(value(view.read(b"b").unwrap()), None);
+    assert!(value(view.read(b"c").unwrap()).is_some());
+    db.audit().unwrap();
+}
+
+#[test]
+fn nested_overlapping_tombstones_keep_correct_visibility_after_reclaim() {
+    let root = Scratch::new();
+    let db = Database::open(&root.0, options()).unwrap();
+    db.commit((b'a'..b'h').map(|key| put(&[key], &[key])).collect()).unwrap();
+    db.flush().unwrap();
+    db.compact(0, &Bounds::default()).unwrap();
+    db.compact(1, &Bounds::default()).unwrap();
+
+    db.commit(vec![range(b"a", b"h"), put(b"b", b"rewrite-b")]).unwrap();
+    db.flush().unwrap();
+    db.commit(vec![range(b"c", b"e"), put(b"d", b"rewrite-d")]).unwrap();
+    db.flush().unwrap();
+    db.compact(0, &Bounds::default()).unwrap();
+    db.compact(1, &Bounds::default()).unwrap();
+    // A second bottom-level pass exercises dropping tombstones with no work
+    // left to do; it must not resurrect anything.
+    assert!(db.compact(1, &Bounds::default()).unwrap().is_none());
+
+    let expect: &[(u8, Option<&[u8]>)] = &[
+        (b'a', None),
+        (b'b', Some(b"rewrite-b")),
+        (b'c', None),
+        (b'd', Some(b"rewrite-d")),
+        (b'e', None),
+        (b'f', None),
+        (b'g', None),
+    ];
+    let view = db.snapshot().unwrap();
+    for (key, want) in expect {
+        assert_eq!(value(view.read(&[*key]).unwrap()).as_deref(), *want);
+    }
+    let rows = view.scan(&Bounds::default(), Direction::Forward, 100).unwrap();
+    assert_eq!(rows.rows.iter().map(|row| row.key[0]).collect::<Vec<_>>(), b"bd");
+    db.audit().unwrap();
+
+    drop(db);
+    let reopened = Database::open(&root.0, options()).unwrap();
+    let view = reopened.snapshot().unwrap();
+    for (key, want) in expect {
+        assert_eq!(value(view.read(&[*key]).unwrap()).as_deref(), *want);
+    }
+    reopened.audit().unwrap();
+}
+

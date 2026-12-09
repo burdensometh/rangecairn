@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::engine::{Database, Snapshot, TableInfo};
+use crate::engine::{Database, RetentionGuard, Snapshot, TableInfo};
 use crate::{invalid, Error, Result};
 
 use super::maintenance::Background;
@@ -32,9 +32,14 @@ struct Server {
 }
 
 struct SnapshotRegistry {
-    entries: BTreeMap<u64, Snapshot>,
+    entries: BTreeMap<u64, Registered>,
     next: u64,
     limit: usize,
+}
+
+struct Registered {
+    snapshot: Snapshot,
+    guard: RetentionGuard,
 }
 
 pub(super) fn serve(database: Database, options: ServerOptions) -> Result<()> {
@@ -213,7 +218,7 @@ impl Server {
                 let snapshot = db.snapshot()?;
                 let seq = snapshot.sequence();
                 let epoch = snapshot.epoch();
-                let id = self.registry()?.add(snapshot)?;
+                let id = self.registry()?.add(db, snapshot)?;
                 writeln!(output, "OK snapshot {id} {seq} {epoch}")?;
             }
             Request::Drop(id) => {
@@ -309,22 +314,30 @@ impl Server {
 }
 
 impl SnapshotRegistry {
-    fn add(&mut self, snapshot: Snapshot) -> Result<u64> {
+    fn add(&mut self, database: &Arc<Database>, snapshot: Snapshot) -> Result<u64> {
         if self.entries.len() >= self.limit {
             return Err(Error::Busy("snapshot limit reached".into()));
         }
         let id = self.next;
         self.next = self.next.checked_add(1).ok_or_else(|| invalid("snapshot identity exhausted"))?;
-        self.entries.insert(id, snapshot);
+        let guard = database.pin(snapshot.sequence())?;
+        self.entries.insert(id, Registered { snapshot, guard });
         Ok(id)
     }
 
     fn find(&self, id: u64) -> Result<Snapshot> {
-        self.entries.get(&id).cloned().ok_or_else(|| Error::Stale(format!("snapshot {id} unavailable")))
+        self.entries
+            .get(&id)
+            .map(|entry| entry.snapshot.clone())
+            .ok_or_else(|| Error::Stale(format!("snapshot {id} unavailable")))
     }
 
     fn remove(&mut self, id: u64) -> Result<()> {
-        self.entries.remove(&id).map(|_| ()).ok_or_else(|| Error::Stale(format!("snapshot {id} unavailable")))
+        let mut entry = self
+            .entries
+            .remove(&id)
+            .ok_or_else(|| Error::Stale(format!("snapshot {id} unavailable")))?;
+        entry.guard.release()
     }
 }
 
