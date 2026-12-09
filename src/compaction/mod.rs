@@ -1,4 +1,4 @@
-mod partition;
+mod merge;
 mod report;
 mod plan;
 
@@ -8,9 +8,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::engine::{FaultPoint, Observer};
-use crate::mem::{Bounds, Frozen, Interval, Point};
+use crate::mem::Bounds;
 use crate::table::{self, BuildOptions, Table};
-use crate::{corrupt, invalid, Result};
+use crate::{corrupt, Result};
 
 pub(crate) use plan::Plan;
 pub use report::{MergeCandidate, MergePreview, SelectionReason};
@@ -72,53 +72,16 @@ pub(crate) fn build(
     observer: &Observer,
 ) -> Result<Built> {
     observer.notify(FaultPoint::MergeCaptured)?;
-    let records = materialize(&plan)?;
-    let partitions = partition::split(records, target_keys)?;
-    let mut tables = Vec::with_capacity(partitions.len());
-    let result = (|| {
-        for (slot, records) in partitions.iter().enumerate() {
-            let id = first_id
-                .checked_add(slot as u64)
-                .filter(|id| *id < u64::MAX)
-                .ok_or_else(|| invalid("table identity exhausted"))?;
-            tables.push(Arc::new(table::build(dir, id, plan.destination, records, block)?));
-        }
-        validate_output(&plan, &tables)?;
-        observer.notify(FaultPoint::MergeBuilt)?;
-        Ok(())
-    })();
-
+    let merge_tables = merge::build_tables(dir, first_id, &plan, target_keys, block)?;
+    let mut tables: Vec<Arc<Table>> = merge_tables;
+    let result = validate_output(&plan, &tables);
     if let Err(error) = result {
         remove_outputs(dir, &tables);
         return Err(error);
     }
-
+    tables.shrink_to_fit();
+    observer.notify(FaultPoint::MergeBuilt)?;
     Ok(Built { tables, plan })
-}
-
-fn materialize(plan: &Plan) -> Result<Frozen> {
-    let mut output = Frozen::default();
-    for table in &plan.inputs {
-        let records = table.all()?;
-        output.points.extend(records.points);
-        output.intervals.extend(records.intervals);
-    }
-    output.points.sort_unstable_by(Point::compare);
-    for pair in output.points.windows(2) {
-        if pair[0].key == pair[1].key
-            && pair[0].version.sequence == pair[1].version.sequence
-            && pair[0].version != pair[1].version
-        {
-            return Err(corrupt("compaction encountered conflicting point records"));
-        }
-    }
-    output.points.dedup();
-    output.intervals.sort_unstable_by(Interval::compare);
-    output.intervals.dedup();
-    if output.empty() {
-        return Err(corrupt("compaction inputs contain no data"));
-    }
-    Ok(output)
 }
 
 fn validate_output(plan: &Plan, tables: &[Arc<Table>]) -> Result<()> {

@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use crate::mem::{Bounds, Key, Sequence};
 
-pub(crate) use reader::Table;
-pub(crate) use writer::{build, BuildOptions};
+pub(crate) use reader::{BlockCursor, Table};
+pub(crate) use writer::{build, BuildOptions, Writer};
 
 pub(crate) const LEVELS: u8 = 3;
 pub(crate) const MAX_TABLES: usize = 16_384;

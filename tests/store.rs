@@ -153,8 +153,7 @@ fn batched_point_reads_follow_the_same_half_open_bounds() {
 }
 
 #[test]
-fn precommit_tail_is_repaired_and_following_commit_gets_contiguous_sequence() {
-    let root = Scratch::new();
+fn precommit_tail_is_repaired_and_following_commit_gets_contiguous_sequence() {    let root = Scratch::new();
     let observer = Observer::new(|point| {
         if point == FaultPoint::WalPrepared {
             return Err(Error::Busy("stop before commit marker".into()));
@@ -173,3 +172,55 @@ fn precommit_tail_is_repaired_and_following_commit_gets_contiguous_sequence() {
     assert_eq!(reopened.commit(vec![put(b"b", b"complete")]).unwrap().first, 1);
     assert_eq!(reopened.audit().unwrap().active_points, 1);
 }
+
+#[test]
+fn streaming_merge_preserves_values_and_snapshot_reads() {
+    let root = Scratch::new();
+    let db = Database::open(&root.0, options()).unwrap();
+    // Several sizable values spread across keys, flushed as multiple L0 files.
+    for (index, chunk) in (0u8..8).collect::<Vec<_>>().chunks(2).enumerate() {
+        let batch: Vec<Mutation> = chunk
+            .iter()
+            .map(|offset| Mutation::Put(vec![b'a' + offset + 1], vec![offset + 1; 64 * 1024]))
+            .collect();
+        db.commit(batch).unwrap();
+        db.flush().unwrap();
+        let _ = index;
+    }
+    let old = db.snapshot().unwrap();
+    let expected: Vec<_> = old.scan(&Bounds::default(), Direction::Forward, 100).unwrap().rows;
+
+    db.commit(vec![range(b"b", b"g"), put(b"c", b"latest")]).unwrap();
+    db.flush().unwrap();
+    let before = db.snapshot().unwrap();
+    let before_rows = before.scan(&Bounds::default(), Direction::Forward, 100).unwrap().rows;
+
+    let merge = db.compact(0, &Bounds::default()).unwrap().unwrap();
+    assert!(merge.outputs.len() > 1, "merge should split into partitions");
+
+    // The latest snapshot and a pre-merge snapshot both keep their answers.
+    let after_rows = db.snapshot().unwrap().scan(&Bounds::default(), Direction::Forward, 100).unwrap().rows;
+    assert_eq!(after_rows, before_rows, "point/range visibility changed across merge");
+    assert_eq!(
+        old.scan(&Bounds::default(), Direction::Forward, 100).unwrap().rows,
+        expected,
+        "retained snapshot changed across merge",
+    );
+    for row in &expected {
+        assert_eq!(old.read(&row.key).unwrap().as_ref().unwrap().value, row.value);
+    }
+    assert!(db.audit().unwrap().physical_range_fragments > 2);
+
+    drop(before);
+    drop(old);
+    assert!(db.collect().unwrap() > 0);
+    drop(db);
+    let reopened = Database::open(&root.0, options()).unwrap();
+    let view = reopened.snapshot().unwrap();
+    assert_eq!(
+        view.scan(&Bounds::default(), Direction::Forward, 100).unwrap().rows,
+        after_rows,
+        "reopened data differs from the published merge",
+    );
+}
+

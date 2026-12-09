@@ -158,6 +158,14 @@ impl Table {
         Ok(output)
     }
 
+    pub(crate) fn point_blocks(&self) -> BlockCursor<'_, Point> {
+        BlockCursor::new(self, &self.index.points)
+    }
+
+    pub(crate) fn interval_blocks(&self) -> BlockCursor<'_, Interval> {
+        BlockCursor::new(self, &self.index.intervals)
+    }
+
     pub(crate) fn verify(&self) -> Result<()> {
         let mut points = None;
         for entry in &self.index.points {
@@ -227,6 +235,59 @@ fn ensure_order<T: Entry>(rows: &[T]) -> Result<()> {
         return Err(corrupt("SST entries are out of order across blocks"));
     }
     Ok(())
+}
+
+/// Reads an SST's point or interval blocks one block at a time so a merge can
+/// stream records without holding an entire input table in memory.
+pub(crate) struct BlockCursor<'a, T: Entry> {
+    table: &'a Table,
+    entries: &'a [IndexEntry],
+    next: usize,
+    rows: Vec<T>,
+    at: usize,
+}
+
+impl<'a, T: Entry + Clone> BlockCursor<'a, T> {
+    fn new(table: &'a Table, entries: &'a [IndexEntry]) -> Self {
+        Self {
+            table,
+            entries,
+            next: 0,
+            rows: Vec::new(),
+            at: 0,
+        }
+    }
+
+    /// Ensures a record is buffered, loading the next block if necessary.
+    /// Returns whether a record is available.
+    pub(crate) fn ensure(&mut self) -> Result<bool> {
+        while self.at == self.rows.len() {
+            if self.next == self.entries.len() {
+                return Ok(false);
+            }
+            let entry = &self.entries[self.next];
+            self.next += 1;
+            self.rows = self.table.read::<T>(entry)?;
+            self.at = 0;
+        }
+        Ok(true)
+    }
+
+    /// Returns the current buffered record without advancing.
+    pub(crate) fn current(&self) -> Option<&T> {
+        self.rows.get(self.at)
+    }
+
+    /// Moves the current record out and advances to the next one.
+    pub(crate) fn take(&mut self) -> Result<Option<T>> {
+        if self.ensure()? {
+            let value = self.rows[self.at].clone();
+            self.at += 1;
+            Ok(Some(value))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 fn verify_block<T: Entry>(
