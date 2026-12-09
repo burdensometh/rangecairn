@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use crate::compaction::{self, MergeReport};
+use crate::guard::{GuardSet, GuardedOutcome, RangeRead};
 use crate::mem::{Bounds, Key, Memtable, Mutation, Sequence};
 use crate::recovery::{self, Catalog, OpenReport};
 use crate::table::{self, BuildOptions, Table};
@@ -19,6 +20,7 @@ pub struct Options {
     pub merge_keys: usize,
     pub max_active_bytes: usize,
     pub max_merge_bytes: u64,
+    pub max_guards: usize,
 }
 
 impl Default for Options {
@@ -28,6 +30,7 @@ impl Default for Options {
             merge_keys: 2048,
             max_active_bytes: 64 * 1024 * 1024,
             max_merge_bytes: 256 * 1024 * 1024,
+            max_guards: 1024,
         }
     }
 }
@@ -35,7 +38,11 @@ impl Default for Options {
 impl Options {
     fn validate(&self) -> Result<()> {
         self.blocks().validate()?;
-        if self.merge_keys == 0 || self.max_active_bytes == 0 || self.max_merge_bytes == 0 {
+        if self.merge_keys == 0
+            || self.max_active_bytes == 0
+            || self.max_merge_bytes == 0
+            || self.max_guards == 0
+        {
             return Err(invalid("engine resource limits must be positive"));
         }
         Ok(())
@@ -116,6 +123,7 @@ struct State {
     retired: Vec<Retired>,
     wal: Wal,
     visible: Sequence,
+    guards: GuardSet,
     write_error: Option<String>,
 }
 
@@ -144,6 +152,7 @@ impl Database {
             retired: Vec::new(),
             wal: recovered.wal,
             visible: recovered.report.replay.high,
+            guards: GuardSet::new(options.max_guards),
             write_error: None,
         };
         Ok(Self {
@@ -176,9 +185,61 @@ impl Database {
         let bytes: usize = operations.iter().map(Mutation::encoded_len).sum();
         let mut state = self.lock()?;
         state.require_writable()?;
+        state.guards.can_record(operations.len())?;
         if bytes > self.options.max_active_bytes.saturating_sub(state.mem.bytes()) {
             return Err(Error::Busy("active memtable limit reached; flush before committing".into()));
         }
+        self.commit_locked(&mut state, operations)
+    }
+
+    /// Captures a snapshot over `bounds` and registers a guard anchored at the
+    /// current committed sequence. The guard authorizes one guarded commit and
+    /// must be released explicitly when it is no longer needed.
+    pub fn read_range(&self, bounds: &Bounds) -> Result<RangeRead> {
+        bounds.validate()?;
+        let mut state = self.lock()?;
+        state.require_writable()?;
+        let baseline = state.visible;
+        let guard = state.guards.open(bounds.clone(), baseline)?;
+        let snapshot = Snapshot {
+            cutoff: baseline,
+            epoch: state.catalog.epoch,
+            mem: Arc::clone(&state.mem),
+            tables: state.tables.clone(),
+        };
+        Ok(RangeRead { guard, baseline, snapshot })
+    }
+
+    /// Validates the guard against every commit recorded after its baseline and
+    /// only then appends the batch. A conflict returns before any sequence is
+    /// allocated or any WAL byte is written.
+    pub fn commit_guarded(&self, guard: u64, operations: Vec<Mutation>) -> Result<GuardedOutcome> {
+        Wal::validate(&operations)?;
+        let bytes: usize = operations.iter().map(Mutation::encoded_len).sum();
+        let mut state = self.lock()?;
+        state.require_writable()?;
+        if state.guards.conflicts(guard)? {
+            return Ok(GuardedOutcome::Conflicted { guard });
+        }
+        // Capacity is refused before appending, so a busy guard window leaves
+        // the WAL and the sequence space untouched.
+        state.guards.can_record(operations.len())?;
+        if bytes > self.options.max_active_bytes.saturating_sub(state.mem.bytes()) {
+            return Err(Error::Busy("active memtable limit reached; flush before committing".into()));
+        }
+        let commit = self.commit_locked(&mut state, operations)?;
+        Ok(GuardedOutcome::Committed {
+            first: commit.first,
+            last: commit.last,
+        })
+    }
+
+    pub fn release_guard(&self, guard: u64) -> Result<()> {
+        let mut state = self.lock()?;
+        state.guards.release(guard)
+    }
+
+    fn commit_locked(&self, state: &mut State, operations: Vec<Mutation>) -> Result<Commit> {
         let stamp = state.wal.append(&operations, &self.observer);
         let stamp = match stamp {
             Ok(stamp) => stamp,
@@ -187,8 +248,11 @@ impl Database {
                 return Err(error);
             }
         };
-        Arc::make_mut(&mut state.mem).apply(stamp, operations);
+        Arc::make_mut(&mut state.mem).apply(stamp, operations.clone());
         state.visible = stamp.last;
+        // Recording happens only after the synced frame and memtable apply, so
+        // the conflict window exactly matches durable committed batches.
+        state.guards.record(stamp, operations);
         Ok(Commit {
             first: stamp.first,
             last: stamp.last,

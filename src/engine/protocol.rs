@@ -11,6 +11,9 @@ const HEX: &[u8; 16] = b"0123456789abcdef";
 pub(super) enum Request {
     Ping,
     Batch(Vec<Mutation>),
+    ReadRange(Bounds, Direction, usize),
+    GuardedCommit(u64, Vec<Mutation>),
+    ReleaseGuard(u64),
     Get(Selector, Vec<u8>),
     Lookup(Selector, Vec<Vec<u8>>),
     Scan(Selector, Direction, Bounds, usize),
@@ -43,6 +46,21 @@ impl Request {
         let request = match command {
             "ping" => Self::Ping,
             "batch" => return Self::parse_batch(parts),
+            "read-range" => {
+                let range = bounds(&mut parts)?;
+                let direction = match required(&mut parts, "direction")? {
+                    "fwd" => Direction::Forward,
+                    "rev" => Direction::Reverse,
+                    _ => return Err(invalid("direction must be fwd or rev")),
+                };
+                let limit = number(required(&mut parts, "limit")?, "limit")?;
+                Self::ReadRange(range, direction, limit)
+            }
+            "guarded-commit" => {
+                let guard = number(required(&mut parts, "guard id")?, "guard id")?;
+                return Self::parse_guarded_commit(guard, parts);
+            }
+            "release-guard" => Self::ReleaseGuard(number(required(&mut parts, "guard id")?, "guard id")?),
             "get" => Self::Get(selector(&mut parts)?, key(required(&mut parts, "key")?)?),
             "lookup" => {
                 let view = selector(&mut parts)?;
@@ -122,6 +140,20 @@ impl Request {
             return Err(invalid("empty batch"));
         }
         Ok(Self::Batch(mutations))
+    }
+
+    fn parse_guarded_commit<'a>(guard: u64, parts: impl Iterator<Item = &'a str>) -> Result<Self> {
+        let mut mutations = Vec::new();
+        for text in parts {
+            if mutations.len() >= MAX_BATCH_OPERATIONS {
+                return Err(invalid("too many mutations"));
+            }
+            mutations.push(mutation(text)?);
+        }
+        if mutations.is_empty() {
+            return Err(invalid("empty batch"));
+        }
+        Ok(Self::GuardedCommit(guard, mutations))
     }
 }
 

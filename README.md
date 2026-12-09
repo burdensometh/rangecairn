@@ -4,6 +4,12 @@ RangeCairn is a single-writer ordered byte-key database for Linux. It stores ato
 
 Keys are ordered lexicographically by unsigned byte. A delete range covers its lower endpoint and excludes its upper endpoint. It hides earlier point records in that span. Later writes to a covered key are visible. A batch assigns consecutive sequence numbers in its listed order and becomes visible at its final sequence, so a delete followed by a put has the opposite result to a put followed by a covering delete. An empty key or value is supported.
 
+## Guarded range reads
+
+`read-range` returns the current rows of a half-open range together with a guard id that records the committed sequence the rows were read at. A later `guarded-commit` with that id writes the batch only when every batch committed after the baseline left the range untouched. A point write conflicts when its key lies inside the range (the upper endpoint is excluded). A range delete conflicts when its half-open span intersects the guarded range; an adjacent delete ending exactly at the lower endpoint does not intersect. A key that was inserted and then deleted still conflicts, because the range experienced an intervening write even though its visible contents look unchanged.
+
+A conflict is detected before any WAL frame is appended, so it allocates no sequence numbers and leaves the commit stream contiguous. Writes entirely outside the range never block the write-back. Guards are process-local: they are not persisted, an unknown or released guard is a `stale` error, and after reopening a directory only new guards are valid. The guarded batches themselves are ordinary durable commits, so a successful write-back remains fully readable after a restart. Use `release-guard` when a guard is no longer needed; the server also caps concurrent guards (see `--guards`).
+
 ## Linux quick start
 
 ```sh
@@ -23,6 +29,9 @@ target/debug/rangecairn request 127.0.0.1:8073 scan latest fwd - - 10
 target/debug/rangecairn request 127.0.0.1:8073 scan 1 rev - - 10
 target/debug/rangecairn request 127.0.0.1:8073 drop 1
 target/debug/rangecairn request 127.0.0.1:8073 collect
+target/debug/rangecairn request 127.0.0.1:8073 read-range 61 64 fwd 10
+target/debug/rangecairn request 127.0.0.1:8073 guarded-commit 1 +62=62617365
+target/debug/rangecairn request 127.0.0.1:8073 release-guard 1
 target/debug/rangecairn request 127.0.0.1:8073 shutdown
 ```
 
@@ -33,6 +42,9 @@ The latest scan returns the rewritten b and original c. The snapshot retains all
 | Request | Arguments and result |
 | --- | --- |
 | batch | One or more `+key=value`, `-key`, or `~start:end` operations. Returns first and last sequences. |
+| read-range | `LOWER UPPER fwd|rev LIMIT`. Returns the visible rows and a `guard` id anchored at the current committed sequence. |
+| guarded-commit | `GUARD` followed by batch operations. Commits only when no batch after the guard's baseline touched its range; otherwise returns `guarded-conflict` without consuming a sequence. |
+| release-guard | `GUARD`. Releases a process-local range guard. |
 | get | `VIEW KEY`. Returns one row or missing. |
 | lookup | `VIEW KEY [KEY ...]`. Returns one result for each input, preserving order and duplicates. |
 | scan | `VIEW fwd|rev LOWER UPPER LIMIT`. Returns rows in scan order and a flag for additional visible rows. |

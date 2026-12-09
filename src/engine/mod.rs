@@ -14,6 +14,7 @@ pub use fault::{FaultPoint, Observer};
 pub use maintenance::{MaintenancePolicy, MaintenanceStatus};
 
 pub use crate::compaction::{MergeCandidate, MergePreview, MergeReport, SelectionReason};
+pub use crate::guard::{GuardedOutcome, RangeRead};
 pub use crate::recovery::{AuditReport, FileKind, InventoryFile, OpenReport};
 pub use crate::visibility::{Scan, Snapshot};
 pub use crate::wal::{ReplayReport, WalBatch, WalTimeline};

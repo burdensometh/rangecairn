@@ -191,6 +191,70 @@ def crash_manifest(binary, root, point, published):
         client(binary, address, "audit")
 
 
+def guarded_ranges(binary, root):
+    with service(binary, root) as (_, address):
+        client(binary, address, "batch +61=41 +62=42 +63=43 +64=44")
+        header = client(binary, address, "read-range 61 63 fwd 10")
+        guard = fields(header[0])["guard"]
+        require(header[0].startswith("OK range-read ") and scan(header) == [("61", "41"), ("62", "42")], header)
+
+        # Writes outside the guarded span must not block the write-back.
+        client(binary, address, "batch +66=46 -64")
+        ok = client(binary, address, f"guarded-commit {guard} +61=6f6b")
+        require(ok == [f"OK guarded-commit guard={guard} commit 7 7"], ok)
+        require(client(binary, address, "get latest 61") == ["OK row 7 61 6f6b"], "guarded put missing")
+
+        # An insert followed by a delete inside the range still conflicts even
+        # though the visible contents end up unchanged.
+        header = client(binary, address, "read-range 61 64 fwd 10")
+        stale = fields(header[0])["guard"]
+        client(binary, address, "batch +62=74656d70")
+        client(binary, address, "batch -62")
+        conflict = client(binary, address, f"guarded-commit {stale} +63=78")
+        require(conflict == [f"OK guarded-conflict guard={stale}"], conflict)
+        state = fields(client(binary, address, "status")[0])
+        require(state["sequence"] == "9", "a conflict must not consume sequence numbers")
+
+        # A delete crossing into the range conflicts; one ending at the lower
+        # boundary does not, because ranges stay half-open.
+        crossed = fields(client(binary, address, "read-range 63 65 fwd 10")[0])["guard"]
+        client(binary, address, "batch ~62:64")
+        require(
+            client(binary, address, f"guarded-commit {crossed} +63=63")
+            == [f"OK guarded-conflict guard={crossed}"],
+            "crossing range delete was not detected",
+        )
+        adjacent = fields(client(binary, address, "read-range 64 66 fwd 10")[0])["guard"]
+        client(binary, address, "batch ~61:64")
+        reply = client(binary, address, f"guarded-commit {adjacent} +65=65")
+        require(reply[0].startswith("OK guarded-commit "), reply)
+        # The two range deletes cover 61..63 and 61..63; only 65 and 66 stay visible.
+        require(
+            scan(client(binary, address, "scan latest fwd - - 20")) == [("65", "65"), ("66", "46")],
+            "range delete visibility after guarded traffic",
+        )
+        client(binary, address, f"release-guard {stale}")
+        require(
+            client(binary, address, f"guarded-commit {stale} +61=6c", expected=2)[0].startswith("ERR stale"),
+            "released guard accepted a commit",
+        )
+    with service(binary, root) as (_, address):
+        # Guards are process-local; the successful guarded batches are durable.
+        require(
+            client(binary, address, f"guarded-commit {guard} +61=6c", expected=2)[0].startswith("ERR stale"),
+            "guard survived a restart",
+        )
+        require(
+            scan(client(binary, address, "scan latest fwd - - 20")) == [("65", "65"), ("66", "46")],
+            "guarded batches did not survive reopen",
+        )
+        fresh = fields(client(binary, address, "read-range 61 66 fwd 10")[0])["guard"]
+        require(
+            client(binary, address, f"guarded-commit {fresh} +67=31")[0].startswith("OK guarded-commit "),
+            "fresh guard rejected on reopened database",
+        )
+
+
 def maintenance(binary, root):
     with service(binary, root, "--maintain", "1,2,2,keep") as (_, address):
         client(binary, address, "maintenance pause")
@@ -229,6 +293,8 @@ def main():
         crash_manifest(binary, root / "prepared-manifest", "manifest-prepared", False)
         crash_manifest(binary, root / "synced-manifest", "manifest-synced", True)
         print("manifest publication and orphan recovery: OK")
+        guarded_ranges(binary, root / "guarded")
+        print("guarded range reads, conflict detection and reopen semantics: OK")
         maintenance(binary, root / "maintenance")
         print("background maintenance pause, resume and durable flush: OK")
 

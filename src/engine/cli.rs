@@ -15,7 +15,7 @@ use super::server::{self, ServerOptions};
 use super::tuning;
 
 const USAGE: &str = "rangecairn serve DIR [--addr IP:PORT] [--block-bytes N] [--merge-keys N]\n\
-    [--active-bytes N] [--merge-bytes N] [--clients N] [--snapshots N]\n\
+    [--active-bytes N] [--merge-bytes N] [--guards N] [--clients N] [--snapshots N]\n\
     [--maintain default|BYTES,L0,L1[,collect|keep]] [--crash POINT | --gate POINT]\n\
 rangecairn request IP:PORT COMMAND [ARG ...]\n\
 rangecairn stream IP:PORT\n\
@@ -119,6 +119,7 @@ impl ServeArguments {
                 "--merge-keys" => db.merge_keys = number(&value, "merge key target")?,
                 "--active-bytes" => db.max_active_bytes = number(&value, "active byte limit")?,
                 "--merge-bytes" => db.max_merge_bytes = number(&value, "merge byte limit")?,
+                "--guards" => db.max_guards = number(&value, "range guard limit")?,
                 "--crash" | "--gate" => {
                     if !matches!(control, Control::None) {
                         return Err(invalid("specify one crash or gate point"));

@@ -117,7 +117,7 @@ fn frame_header(bytes: &[u8]) -> Result<Frame> {
         b""
     } else {
         match kind {
-            "scan" | "lookup" => b"ROW ",
+            "scan" | "lookup" | "range-read" => b"ROW ",
             "tables" => b"TABLE ",
             "inventory" | "audit" => b"FILE ",
             "plan" => b"INPUT ",
@@ -127,6 +127,15 @@ fn frame_header(bytes: &[u8]) -> Result<Frame> {
     };
     let rows = if prefix.is_empty() {
         0
+    } else if kind == "range-read" {
+        // Header shape: OK range-read guard=N baseline=N rows=N more=N
+        let mut count = 0;
+        for field in fields.by_ref() {
+            if let Some(value) = field.strip_prefix("rows=") {
+                count = number(value, "response count")?;
+            }
+        }
+        count
     } else {
         number(
             fields.next().ok_or_else(|| Error::Closed("missing response count".into()))?,

@@ -183,6 +183,39 @@ impl Server {
                 }
                 writeln!(output, "OK commit {} {}", result.first, result.last)?;
             }
+            Request::ReadRange(bounds, direction, limit) => {
+                let read = db.read_range(&bounds)?;
+                let scan = read.snapshot.scan(&bounds, direction, limit)?;
+                writeln!(
+                    output,
+                    "OK range-read guard={} baseline={} rows={} more={}",
+                    read.guard,
+                    read.baseline,
+                    scan.rows.len(),
+                    u8::from(scan.more)
+                )?;
+                for row in scan.rows {
+                    protocol::write_row(output, row, "ROW ")?;
+                }
+            }
+            Request::GuardedCommit(guard, mutations) => {
+                let result = db.commit_guarded(guard, mutations)?;
+                if let Some(background) = &self.background {
+                    let _ = background.notify();
+                }
+                match result {
+                    crate::guard::GuardedOutcome::Committed { first, last } => {
+                        writeln!(output, "OK guarded-commit guard={guard} commit {first} {last}")?;
+                    }
+                    crate::guard::GuardedOutcome::Conflicted { guard } => {
+                        writeln!(output, "OK guarded-conflict guard={guard}")?;
+                    }
+                }
+            }
+            Request::ReleaseGuard(guard) => {
+                db.release_guard(guard)?;
+                writeln!(output, "OK guard-released {guard}")?;
+            }
             Request::Get(view, key) => {
                 let view = self.view(view)?;
                 match view.read(&key)? {

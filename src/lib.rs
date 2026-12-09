@@ -1,10 +1,13 @@
 mod compaction;
 pub mod engine;
+mod guard;
 pub mod mem;
 mod recovery;
 mod table;
 mod visibility;
 mod wal;
+
+pub use guard::{GuardedOutcome, RangeRead};
 
 use std::fmt;
 use std::io;
